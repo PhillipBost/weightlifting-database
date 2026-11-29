@@ -2,6 +2,14 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Added] - 2026-11-29 (Eastern Standard Time)
+
+- **Automated Sport80 Member-Page Verifier for Pending Homonym Splits (`scripts/production/lib/homonym-sport80-matcher.js`, `scripts/production/verify-homonym-splits-sport80.js`, `scripts/production/execute-approved-homonym-splits.js`, `tests/homonym-sport80-verifier.test.js`)**:
+  - Built `scripts/production/verify-homonym-splits-sport80.js` to audit `PENDING` `homonym_split` tickets in `public.admin_review_queue` using one shared Puppeteer browser, scraping each sibling's Sport80 member page once and caching histories by `internal_id`.
+  - Implemented pure-logic scorecard reconciliation in `scripts/production/lib/homonym-sport80-matcher.js` matching meet name, date window (`±14` days standard / `±30` days for Online Qualifiers), boundary-safe weight class, total, snatch, clean and jerk, and bodyweight, annotating `admin_review_queue.evidence.sport80_verification` (`VERIFIED_COMPLETE`, `VERIFIED_NO_CHANGES_NEEDED`, `PARTIAL`, `MISSING_INTERNAL_IDS`, `SCRAPE_ERROR`) and pre-filling uniquely verified `split_plan` assignments without directly mutating `usaw_meet_results`.
+  - Extended `scripts/production/execute-approved-homonym-splits.js` with a fast path for `sport80_verification.batch_approvable === true` tickets to execute exact `result_id` reassignments (`from_lifter_id -> to_lifter_id`) across any sibling and cleanly resolve zero-move `VERIFIED_NO_CHANGES_NEEDED` tickets.
+  - Added Jest unit test suite `tests/homonym-sport80-verifier.test.js` covering matching edge cases and all verification status classifications.
+
 ## [Added] - 2026-11-27 (Eastern Standard Time)
 
 - **Cross-Federation Drain Runs Audit Table (`migrations/create_cross_federation_drain_runs_table.sql`)**:

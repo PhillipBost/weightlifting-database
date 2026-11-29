@@ -19,9 +19,9 @@ const minimist = require('minimist');
 const { createClient } = require('@supabase/supabase-js');
 const { enqueueMeetShards } = require('./lib/meet-shard-refresh');
 
-const args = minimist(process.argv.slice(2));
+const args = minimist(process.argv.slice(2), { string: ['queue-id'] });
 const isDryRun = args['dry-run'] === true || args.d === true;
-const targetQueueId = args['queue-id'] ? parseInt(args['queue-id'], 10) : null;
+const targetQueueId = args['queue-id'] ? String(args['queue-id']).trim() : null;
 const batchLimit = args.limit ? parseInt(args.limit, 10) : 50;
 
 const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -50,14 +50,142 @@ async function executeSplit(queueItem) {
     const collapsedLifterId = typeof queueItem.primary_entity_id === 'number' ? queueItem.primary_entity_id : 0;
     const evidence = queueItem.evidence || {};
     const splitPlan = evidence.split_plan;
+    const sport80Verification = evidence.sport80_verification;
+
+    const originalAthleteName = sanitizeAthleteName(
+        splitPlan?.originalAthleteName || evidence.athlete_name || queueItem.title
+    );
+
+    // Fast Path: 100% Sport80-Verified Exact result_id Reassignments (multi-donor & zero-move safe)
+    if (
+        sport80Verification &&
+        sport80Verification.batch_approvable === true &&
+        Array.isArray(sport80Verification.reassignments)
+    ) {
+        const reassignments = sport80Verification.reassignments;
+        console.log(`\n================================================================`);
+        console.log(`⚙️  Executing Sport80-Verified Homonym Split for: "${originalAthleteName}"`);
+        console.log(`   Queue ID:             ${queueId}`);
+        console.log(`   Verification Status:  ${sport80Verification.status}`);
+        console.log(`   Exact Reassignments:  ${reassignments.length}`);
+        console.log(`   Approved By:          ${queueItem.resolved_by || 'Admin'}`);
+        console.log(`   Mode:                 ${isDryRun ? 'DRY-RUN (Simulate Only)' : 'LIVE EXECUTION'}`);
+        console.log(`================================================================`);
+
+        const involvedLifterIds = new Set();
+        const affectedMeetIds = new Set();
+        let movedCount = 0;
+        let skippedCount = 0;
+
+        for (const sib of sport80Verification.siblings || []) {
+            if (typeof sib.lifter_id === 'number' && sib.lifter_id > 0) {
+                involvedLifterIds.add(sib.lifter_id);
+            }
+        }
+
+        for (const move of reassignments) {
+            if (!move.result_id || !move.to_lifter_id || Number(move.from_lifter_id) === Number(move.to_lifter_id)) {
+                skippedCount++;
+                continue;
+            }
+            if (typeof move.from_lifter_id === 'number' && move.from_lifter_id > 0) involvedLifterIds.add(move.from_lifter_id);
+            if (typeof move.to_lifter_id === 'number' && move.to_lifter_id > 0) involvedLifterIds.add(move.to_lifter_id);
+
+            if (isDryRun) {
+                movedCount++;
+                if (move.meet_id) affectedMeetIds.add(move.meet_id);
+                console.log(`  🎯 [DRY RUN] Would reassign result_id ${move.result_id} (Meet ${move.meet_id}, "${move.meet_name || 'N/A'}"): lifter_id ${move.from_lifter_id} -> ${move.to_lifter_id}`);
+            } else {
+                let upd = supabase
+                    .from('usaw_meet_results')
+                    .update({
+                        lifter_id: move.to_lifter_id,
+                        updated_at: new Date().toISOString()
+                    })
+                    .eq('result_id', move.result_id);
+
+                if (move.from_lifter_id != null) {
+                    upd = upd.eq('lifter_id', move.from_lifter_id);
+                }
+
+                const { data: updatedRows, error: updErr } = await upd.select('result_id');
+                if (updErr) {
+                    throw new Error(`Failed to reassign result_id ${move.result_id} to lifter_id ${move.to_lifter_id}: ${updErr.message}`);
+                }
+                const updatedCount = updatedRows ? updatedRows.length : 0;
+                if (updatedCount > 0) {
+                    movedCount += updatedCount;
+                    if (move.meet_id) affectedMeetIds.add(move.meet_id);
+                    console.log(`  🎯 Reassigned result_id ${move.result_id} (Meet ${move.meet_id}): lifter_id ${move.from_lifter_id} -> ${move.to_lifter_id}`);
+                } else {
+                    skippedCount++;
+                    console.log(`  ℹ️  Result #${move.result_id} already attributed to lifter_id ${move.to_lifter_id} (or moved earlier); 0 rows changed.`);
+                }
+            }
+        }
+
+        const uniqueLifterIds = Array.from(involvedLifterIds);
+        if (!isDryRun && movedCount > 0 && uniqueLifterIds.length > 0) {
+            const queueRows = uniqueLifterIds.map(lid => ({
+                federation: 'usaw',
+                entity_id: lid,
+                enqueued_at: new Date().toISOString()
+            }));
+            const { error: qErr } = await supabase
+                .from('athlete_shard_queue')
+                .upsert(queueRows, { onConflict: 'federation,entity_id' });
+            if (qErr) {
+                console.warn('  ⚠️ Failed to enqueue to athlete_shard_queue:', qErr.message);
+            } else {
+                console.log(`  📢 Enqueued ${uniqueLifterIds.length} athlete ID(s) to public.athlete_shard_queue.`);
+            }
+        }
+
+        if (!isDryRun && affectedMeetIds.size > 0) {
+            const meetEnq = await enqueueMeetShards(supabase, 'usaw', Array.from(affectedMeetIds));
+            if (meetEnq.enqueued > 0) {
+                console.log(`  📢 Enqueued ${meetEnq.enqueued} meet ID(s) to public.meet_shard_queue.`);
+            }
+        }
+
+        const summaryPayload = {
+            executed_at: new Date().toISOString(),
+            execution_mode: 'sport80_verified',
+            verification_status: sport80Verification.status,
+            reassignments_requested: reassignments.length,
+            reassignments_applied: movedCount,
+            reassignments_already_current: skippedCount,
+            involved_lifter_ids: uniqueLifterIds
+        };
+
+        if (isDryRun) {
+            console.log(`  🔄 [DRY RUN] Simulated Sport80-verified execution summary:\n`, JSON.stringify(summaryPayload, null, 2));
+        } else {
+            const { error: resErr } = await supabase
+                .from('admin_review_queue')
+                .update({
+                    status: 'RESOLVED',
+                    resolved_at: queueItem.resolved_at || new Date().toISOString(),
+                    evidence: {
+                        ...evidence,
+                        execution_summary: summaryPayload
+                    }
+                })
+                .eq('id', queueId);
+
+            if (resErr) {
+                console.error(`  ❌ Failed to update status to RESOLVED for Queue ID ${queueId}:`, resErr.message);
+            } else {
+                console.log(`  ✅ Successfully finalized Admin Review Queue ID: ${queueId} (Status -> 'RESOLVED').`);
+            }
+        }
+
+        return summaryPayload;
+    }
 
     if (!splitPlan || !Array.isArray(splitPlan.splits) || splitPlan.splits.length < 2) {
         throw new Error(`Queue ID ${queueId} split_plan is missing or has fewer than 2 candidate splits.`);
     }
-
-    const originalAthleteName = sanitizeAthleteName(
-        splitPlan.originalAthleteName || evidence.athlete_name || queueItem.title
-    );
 
     // Resolve donor / anchor lifter ID holding scorecards
     let donorLifterId = evidence.anchor_lifter_id || (collapsedLifterId > 0 ? collapsedLifterId : null);
