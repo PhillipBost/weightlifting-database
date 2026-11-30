@@ -1204,7 +1204,7 @@ async function scrapeDivisionRankings(page, divisionCode, startDate, endDate) {
     }
 }
 
-async function batchEnrichAthletes(scrapedAthletes, startDate, endDate, ageCategory, weightClass, forceUpdate = false, targetLifterName = null, dryRun = false) {
+async function batchEnrichAthletes(scrapedAthletes, startDate, endDate, ageCategory, weightClass, forceUpdate = false, targetLifterName = null, dryRun = false, skipTargetLifterMembershipUpdate = false) {
     if (scrapedAthletes.length === 0) return;
 
     console.log(`    📊 Batch enrichment: Processing ${scrapedAthletes.length} athletes from scraped data...`);
@@ -1350,7 +1350,14 @@ async function batchEnrichAthletes(scrapedAthletes, startDate, endDate, ageCateg
             }
 
             // NEW: Batch update usaw_lifters.membership_number if found in rankings
-            if (scrapedAthlete.membershipNumber) {
+            // Guard: when multiple homonym candidates exist for targetLifterName, defer
+            // membership_number updates until Tier 1.5 confirms or creates the true lifter_id.
+            const isAmbiguousTargetLifter = skipTargetLifterMembershipUpdate &&
+                targetLifterName &&
+                dbResult.lifter_name &&
+                dbResult.lifter_name.trim().toLowerCase() === targetLifterName.trim().toLowerCase();
+
+            if (scrapedAthlete.membershipNumber && !isAmbiguousTargetLifter) {
                 // Clean the number (remove # prefix if present)
                 const cleanMemNum = scrapedAthlete.membershipNumber.replace(/[^\d]/g, '');
 
@@ -1619,7 +1626,7 @@ function generateAlternativeDivisions(originalCategory, bodyWeight, eventDateStr
     return uniqueCandidates;
 }
 
-async function runBase64UrlLookupProtocol(lifterName, potentialLifterIds, targetMeetId, eventDate, ageCategory, weightClass, bodyweight = null, isFallbackCheck = false, expectedTotal = null, expectedSnatch = null, expectedCJ = null, browser = null, forceUpdate = false, dryRun = false) {
+async function runBase64UrlLookupProtocol(lifterName, potentialLifterIds, targetMeetId, eventDate, ageCategory, weightClass, bodyweight = null, isFallbackCheck = false, expectedTotal = null, expectedSnatch = null, expectedCJ = null, browser = null, forceUpdate = false, dryRun = false, returnUnmatchedScraped = false) {
     if (!isFallbackCheck) {
         console.log(`  🔍 Tier 1: Base64 URL Lookup Protocol (Division Rankings)`);
     } else {
@@ -1705,7 +1712,8 @@ async function runBase64UrlLookupProtocol(lifterName, potentialLifterIds, target
                     expectedCJ,
                     browser,
                     forceUpdate,
-                    dryRun
+                    dryRun,
+                    returnUnmatchedScraped
                 );
             }
         }
@@ -1758,8 +1766,9 @@ async function runBase64UrlLookupProtocol(lifterName, potentialLifterIds, target
         }
 
         // BATCH ENRICHMENT - Update all matching athletes in the database
-        // Pass lifterName as targetLifterName to scope forceUpdate
-        await batchEnrichAthletes(scrapedAthletes, startDate, endDate, ageCategory, weightClass, forceUpdate, lifterName, dryRun);
+        // Pass lifterName as targetLifterName to scope forceUpdate; defer target lifter
+        // membership_number writes when multiple homonym candidates exist.
+        await batchEnrichAthletes(scrapedAthletes, startDate, endDate, ageCategory, weightClass, forceUpdate, lifterName, dryRun, potentialLifterIds.length > 1);
 
         // VERIFICATION - Check if target lifter was found
         let targetAthlete = null;
@@ -2094,6 +2103,35 @@ async function runBase64UrlLookupProtocol(lifterName, potentialLifterIds, target
                 };
             }
 
+            // If caller opted into handling newly discovered internal_ids (e.g. WsoBackfillEngine),
+            // check globally by internal_id first (in case of spelling variance), otherwise surface
+            // the scraped athlete as a new lifter candidate instead of discarding it.
+            if (returnUnmatchedScraped && targetAthlete.internalId) {
+                const { data: globalMatch, error: globalErr } = await supabase
+                    .from('usaw_lifters')
+                    .select('lifter_id, athlete_name, internal_id')
+                    .eq('internal_id', targetAthlete.internalId)
+                    .maybeSingle();
+
+                if (!globalErr && globalMatch) {
+                    console.log(`    🔗 Global internal_id match: internal_id ${targetAthlete.internalId} belongs to Lifter #${globalMatch.lifter_id} ("${globalMatch.athlete_name}")`);
+                    return {
+                        lifterId: globalMatch.lifter_id,
+                        scrapedData: targetAthlete,
+                        isNewLifterCandidate: false,
+                        resolvedGloballyByInternalId: true
+                    };
+                }
+
+                console.log(`    🆕 Discovered new lifter candidate: "${lifterName}" with unlinked Sport80 internal_id ${targetAthlete.internalId}`);
+                return {
+                    lifterId: null,
+                    scrapedData: targetAthlete,
+                    isNewLifterCandidate: true,
+                    resolvedGloballyByInternalId: false
+                };
+            }
+
             // Can't disambiguate - fall back to Tier 2
             console.log(`    ⚠️ Multiple candidates exist (${potentialLifterIds.length}) - proceeding to Tier 2 for disambiguation`);
             return null;
@@ -2132,7 +2170,9 @@ async function runBase64UrlLookupProtocol(lifterName, potentialLifterIds, target
                     null,
                     null,
                     browser,
-                    forceUpdate
+                    forceUpdate,
+                    dryRun,
+                    returnUnmatchedScraped
                 );
 
                 if (result) {

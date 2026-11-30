@@ -255,10 +255,147 @@ class WsoBackfillEngine {
                         result.best_cj,
                         null,
                         this.config.force,
-                        this.config.dryRun
+                        this.config.dryRun,
+                        true // returnUnmatchedScraped: surface newly discovered internal_ids for lifter provisioning
                     );
 
-                    if (tier1Result) {
+                    if (tier1Result && (tier1Result.isNewLifterCandidate || tier1Result.resolvedGloballyByInternalId)) {
+                        const scraped = tier1Result.scrapedData || {};
+                        const newInternalId = scraped.internalId;
+                        let memNum = scraped.membershipNumber || null;
+
+                        // If rankings row did not include membership_number, check the newly discovered member page once
+                        if (!memNum && newInternalId) {
+                            const memberVerification = await verifyLifterParticipationInMeet(
+                                newInternalId,
+                                result.meet_id,
+                                result.lifter_name,
+                                result.weight_class,
+                                result.total,
+                                result.best_snatch,
+                                result.best_cj
+                            );
+                            if (memberVerification?.metadata?.membershipNumber) {
+                                memNum = memberVerification.metadata.membershipNumber;
+                                this.logger.info(`  📝 Recovered Membership Number ${memNum} from Sport80 member/${newInternalId}`);
+                            }
+                        }
+
+                        const metadataUpdate = {};
+                        if (scraped.club) metadataUpdate.club_name = scraped.club;
+                        if (scraped.wso) metadataUpdate.wso = scraped.wso;
+                        if (scraped.gender) metadataUpdate.gender = scraped.gender;
+                        if (scraped.nationalRank) metadataUpdate.national_rank = parseInt(scraped.nationalRank, 10);
+                        if (scraped.competitionAge) metadataUpdate.competition_age = parseInt(scraped.competitionAge, 10);
+
+                        if (tier1Result.isNewLifterCandidate) {
+                            if (this.config.dryRun) {
+                                this.logger.info(`  [DRY RUN] Would create new usaw_lifters record for "${result.lifter_name}" (internal_id: ${newInternalId}, membership_number: ${memNum || 'null'})`);
+                                this.logger.info(`  [DRY RUN] Would reassign result ${result.result_id} from Lifter ${result.lifter_id} to new lifter and update metadata: ${Object.keys(metadataUpdate).join(', ') || 'none'}`);
+                                success = true;
+                                session.completed++;
+                            } else {
+                                const { data: createdLifter, error: createErr } = await this.supabase
+                                    .from('usaw_lifters')
+                                    .insert({
+                                        athlete_name: result.lifter_name,
+                                        internal_id: newInternalId,
+                                        membership_number: memNum
+                                    })
+                                    .select('lifter_id')
+                                    .single();
+
+                                if (createErr || !createdLifter) {
+                                    this.logger.error(`  ❌ Failed to create new lifter for "${result.lifter_name}" (internal_id ${newInternalId}): ${createErr?.message || 'unknown error'}`);
+                                } else {
+                                    this.logger.info(`  🆕 Created Lifter #${createdLifter.lifter_id} for "${result.lifter_name}" (internal_id: ${newInternalId}, membership_number: ${memNum || 'null'})`);
+                                    const resultUpdate = { ...metadataUpdate, lifter_id: createdLifter.lifter_id };
+                                    const { error: resUpdErr } = await this.supabase
+                                        .from('usaw_meet_results')
+                                        .update(resultUpdate)
+                                        .eq('result_id', result.result_id);
+
+                                    if (resUpdErr) {
+                                        this.logger.error(`  ❌ Failed to reassign/enrich result ${result.result_id} to Lifter #${createdLifter.lifter_id}: ${resUpdErr.message}`);
+                                    } else {
+                                        this.logger.info(`  ✅ Reassigned result ${result.result_id} from Lifter ${result.lifter_id} -> Lifter #${createdLifter.lifter_id} and applied metadata (${Object.keys(metadataUpdate).join(', ') || 'none'})`);
+                                        if (result.lifter_id && result.lifter_id !== createdLifter.lifter_id) {
+                                            const { count } = await this.supabase
+                                                .from('usaw_meet_results')
+                                                .select('*', { count: 'exact', head: true })
+                                                .eq('lifter_id', result.lifter_id);
+                                            if (count === 0) {
+                                                const { error: delErr } = await this.supabase
+                                                    .from('usaw_lifters')
+                                                    .delete()
+                                                    .eq('lifter_id', result.lifter_id);
+                                                if (delErr) {
+                                                    this.logger.error(`  ❌ Failed to delete orphaned lifter ${result.lifter_id}: ${delErr.message}`);
+                                                } else {
+                                                    this.logger.info(`  🗑️ Deleted orphaned duplicate profile Lifter #${result.lifter_id}`);
+                                                }
+                                            }
+                                        }
+                                        success = true;
+                                        session.completed++;
+                                    }
+                                }
+                            }
+                        } else if (tier1Result.resolvedGloballyByInternalId) {
+                            const targetLifterId = tier1Result.lifterId;
+                            if (this.config.dryRun) {
+                                this.logger.info(`  [DRY RUN] Would reassign result ${result.result_id} from Lifter ${result.lifter_id} to globally matched Lifter #${targetLifterId} (internal_id: ${newInternalId}) and update metadata: ${Object.keys(metadataUpdate).join(', ') || 'none'}`);
+                                if (memNum) {
+                                    this.logger.info(`  [DRY RUN] Would save Membership Number ${memNum} for Lifter #${targetLifterId}`);
+                                }
+                                success = true;
+                                session.completed++;
+                            } else {
+                                if (memNum) {
+                                    const { error: memErr } = await this.supabase
+                                        .from('usaw_lifters')
+                                        .update({ membership_number: memNum })
+                                        .eq('lifter_id', targetLifterId);
+                                    if (memErr) {
+                                        this.logger.warn(`  ⚠️ Failed to save membership number on Lifter #${targetLifterId}: ${memErr.message}`);
+                                    } else {
+                                        this.logger.info(`  💾 Saved Membership Number ${memNum} for Lifter #${targetLifterId}`);
+                                    }
+                                }
+
+                                const resultUpdate = { ...metadataUpdate, lifter_id: targetLifterId };
+                                const { error: resUpdErr } = await this.supabase
+                                    .from('usaw_meet_results')
+                                    .update(resultUpdate)
+                                    .eq('result_id', result.result_id);
+
+                                if (resUpdErr) {
+                                    this.logger.error(`  ❌ Failed to reassign/enrich result ${result.result_id} to Lifter #${targetLifterId}: ${resUpdErr.message}`);
+                                } else {
+                                    this.logger.info(`  ✅ Reassigned result ${result.result_id} from Lifter ${result.lifter_id} -> Lifter #${targetLifterId} and applied metadata (${Object.keys(metadataUpdate).join(', ') || 'none'})`);
+                                    if (result.lifter_id && result.lifter_id !== targetLifterId) {
+                                        const { count } = await this.supabase
+                                            .from('usaw_meet_results')
+                                            .select('*', { count: 'exact', head: true })
+                                            .eq('lifter_id', result.lifter_id);
+                                        if (count === 0) {
+                                            const { error: delErr } = await this.supabase
+                                                .from('usaw_lifters')
+                                                .delete()
+                                                .eq('lifter_id', result.lifter_id);
+                                            if (delErr) {
+                                                this.logger.error(`  ❌ Failed to delete orphaned lifter ${result.lifter_id}: ${delErr.message}`);
+                                            } else {
+                                                this.logger.info(`  🗑️ Deleted orphaned duplicate profile Lifter #${result.lifter_id}`);
+                                            }
+                                        }
+                                    }
+                                    success = true;
+                                    session.completed++;
+                                }
+                            }
+                        }
+                    } else if (tier1Result) {
                         success = true;
                         session.completed++;
                         this.logger.info(`✅ Tier 1 Discovery Success: Disambiguated/Verified via Rankings Search`);

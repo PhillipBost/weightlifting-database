@@ -2,6 +2,13 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Added] - 2026-11-30 (Eastern Standard Time)
+
+- **New Homonym Lifter Provisioning in Unified Scraper Weightlifting State Organization (WSO) Backfill (`scripts/production/database-importer-custom.js`, `scripts/unified-scraper/lib/engines/wso-backfill-engine.js`)**:
+  - Added an opt-in `returnUnmatchedScraped` parameter to `runBase64UrlLookupProtocol()` so callers can receive newly discovered Sport80 `internal_id` records (or global `internal_id` matches across spelling variants) when all existing same-name candidates already own different `internal_id` values.
+  - Extended `WsoBackfillEngine` (`--mode wso`) to recover `membership_number` from the newly discovered Sport80 member page, provision the new `public.usaw_lifters` row (or reassign to a globally matched `internal_id` row), update `public.usaw_meet_results` with the reassigned `lifter_id` and scraped metadata, and clean up orphaned zero-result duplicate profiles (with full `--dry-run` preview support).
+  - Guarded `batchEnrichAthletes()` against writing `usaw_lifters.membership_number` onto an undisambiguated homonym profile when multiple candidates exist, deferring the membership number write until Tier 1.5 confirms or creates the true `lifter_id`.
+
 ## [Fixed] - 2026-11-30 (Eastern Standard Time)
 
 - **Sport80 Homonym Verifier Database Annotation Payload & Non-Zero Exit (`scripts/production/verify-homonym-splits-sport80.js`)**:
