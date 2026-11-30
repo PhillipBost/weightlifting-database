@@ -2,6 +2,12 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2026-11-29 (Eastern Standard Time)
+
+- **Admin Review Queue `RESOLVED` Status Constraint & Error Propagation (`migrations/add_resolved_status_to_admin_review_queue.sql`, `scripts/production/execute-approved-homonym-splits.js`)**:
+  - Prepared an owner-run Structured Query Language (SQL) migration updating `admin_review_queue_status_check` to permit `'RESOLVED'` alongside `'PENDING'`, `'APPROVED'`, `'REJECTED'`, and `'DISMISSED'`.
+  - Updated `scripts/production/execute-approved-homonym-splits.js` to throw when finalizing `admin_review_queue.status = 'RESOLVED'` fails (preventing false-positive `Successful` counts) and exit with code `1` whenever `Failed > 0` or a fatal error occurs.
+
 ## [Added] - 2026-11-29 (Eastern Standard Time)
 
 - **Automated Sport80 Member-Page Verifier for Pending Homonym Splits (`scripts/production/lib/homonym-sport80-matcher.js`, `scripts/production/verify-homonym-splits-sport80.js`, `scripts/production/execute-approved-homonym-splits.js`, `tests/homonym-sport80-verifier.test.js`)**:

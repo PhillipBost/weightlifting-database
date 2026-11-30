@@ -174,10 +174,9 @@ async function executeSplit(queueItem) {
                 .eq('id', queueId);
 
             if (resErr) {
-                console.error(`  ❌ Failed to update status to RESOLVED for Queue ID ${queueId}:`, resErr.message);
-            } else {
-                console.log(`  ✅ Successfully finalized Admin Review Queue ID: ${queueId} (Status -> 'RESOLVED').`);
+                throw new Error(`Failed to update status to RESOLVED for Queue ID ${queueId}: ${resErr.message}`);
             }
+            console.log(`  ✅ Successfully finalized Admin Review Queue ID: ${queueId} (Status -> 'RESOLVED').`);
         }
 
         return summaryPayload;
@@ -496,10 +495,9 @@ async function executeSplit(queueItem) {
             .eq('id', queueId);
 
         if (resErr) {
-            console.error(`  ❌ Failed to update status to RESOLVED for Queue ID ${queueId}:`, resErr.message);
-        } else {
-            console.log(`  ✅ Successfully finalized Admin Review Queue ID: ${queueId} (Status -> 'RESOLVED').`);
+            throw new Error(`Failed to update status to RESOLVED for Queue ID ${queueId}: ${resErr.message}`);
         }
+        console.log(`  ✅ Successfully finalized Admin Review Queue ID: ${queueId} (Status -> 'RESOLVED').`);
     }
 
     return summaryPayload;
@@ -562,8 +560,13 @@ async function main() {
         console.log(`   Failed:      ${errorCount}`);
         console.log('================================================================\n');
 
+        if (errorCount > 0) {
+            process.exit(1);
+        }
+
     } catch (err) {
         console.error('💥 Fatal engine error:', err.message);
+        process.exit(1);
     }
 }
 
