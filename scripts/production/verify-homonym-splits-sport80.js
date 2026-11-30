@@ -424,6 +424,8 @@ async function main() {
             scrapeErrors: 0,
             totalReassignmentsProposed: 0,
             memberPagesScraped: 0,
+            annotationsSaved: 0,
+            annotationErrors: 0,
             executionTimeMs: Date.now() - startTime
         };
         console.log('__HOMONYM_VERIFY_SUMMARY_JSON__:' + JSON.stringify(emptySummary));
@@ -443,6 +445,8 @@ async function main() {
         SCRAPE_ERROR: 0
     };
     let totalReassignmentsProposed = 0;
+    let annotationsSaved = 0;
+    let annotationErrors = 0;
 
     let browser = null;
     try {
@@ -526,14 +530,15 @@ async function main() {
                 const { error: updErr } = await supabase
                     .from('admin_review_queue')
                     .update({
-                        evidence: updatedEvidence,
-                        updated_at: new Date().toISOString()
+                        evidence: updatedEvidence
                     })
                     .eq('id', ticket.id);
 
                 if (updErr) {
+                    annotationErrors++;
                     console.error(`  ❌ Failed to annotate Queue #${ticket.id}: ${updErr.message}`);
                 } else {
+                    annotationsSaved++;
                     console.log(`  💾 Annotated Queue #${ticket.id} with sport80_verification proof (status kept PENDING).`);
                 }
             }
@@ -555,6 +560,8 @@ async function main() {
         scrapeErrors: counts.SCRAPE_ERROR,
         totalReassignmentsProposed,
         memberPagesScraped,
+        annotationsSaved,
+        annotationErrors,
         executionTimeMs: Date.now() - startTime
     };
 
@@ -568,11 +575,13 @@ async function main() {
     console.log(`  SCRAPE_ERROR:               ${summary.scrapeErrors}`);
     console.log(`  Reassignments Proposed:     ${summary.totalReassignmentsProposed}`);
     console.log(`  Sport80 Member Pages Scraped: ${summary.memberPagesScraped}`);
+    console.log(`  Annotations Saved:          ${summary.annotationsSaved}`);
+    console.log(`  Annotation Errors:          ${summary.annotationErrors}`);
     console.log(`  Execution Time:             ${summary.executionTimeMs}ms`);
     console.log('================================================================\n');
 
     console.log('__HOMONYM_VERIFY_SUMMARY_JSON__:' + JSON.stringify(summary));
-    process.exit(0);
+    process.exit(annotationErrors > 0 ? 1 : 0);
 }
 
 main().catch(err => {

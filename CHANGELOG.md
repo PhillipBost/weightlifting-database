@@ -2,6 +2,12 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2026-11-30 (Eastern Standard Time)
+
+- **Sport80 Homonym Verifier Database Annotation Payload & Non-Zero Exit (`scripts/production/verify-homonym-splits-sport80.js`)**:
+  - Removed the non-existent `updated_at` column from the `public.admin_review_queue` update payload so live verification runs persist `evidence.sport80_verification` cleanly.
+  - Added `annotationsSaved` and `annotationErrors` counters to the console summary and `__HOMONYM_VERIFY_SUMMARY_JSON__` JavaScript Object Notation (JSON) payload, exiting with code `1` whenever any database write fails (`annotationErrors > 0`).
+
 ## [Fixed] - 2026-11-29 (Eastern Standard Time)
 
 - **Admin Review Queue `RESOLVED` Status Constraint & Error Propagation (`migrations/add_resolved_status_to_admin_review_queue.sql`, `scripts/production/execute-approved-homonym-splits.js`)**:
