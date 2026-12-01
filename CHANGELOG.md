@@ -11,6 +11,12 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Fixed] - 2026-11-30 (Eastern Standard Time)
 
+- **Duplicate Scorecard Collision Handling & `lifter_id`-First Manual Triage in Homonym Split Execution (`scripts/production/execute-approved-homonym-splits.js`, `tests/execute-approved-homonym-splits.test.js`)**:
+  - Added PostgreSQL unique constraint (`meet_results_unique_performance_key`, code `23505`) collision detection and full performance comparison (`meet_id`, `date`, `age_category`, `weight_class`, `body_weight_kg`, snatch attempts/best, clean and jerk attempts/best, and `total`) via a shared `applyResultReassignment()` helper used by both the Sport80-verified fast path and manually approved `PARTIAL` / `MISSING_INTERNAL_IDS` tickets.
+  - When a target lifter already holds an identical performance row, the redundant donor row is deleted, its snapshot is recorded under `evidence.execution_summary.deduplicated_collisions`, and both athlete and meet shard refreshes are enqueued so the ticket resolves cleanly.
+  - When a colliding row on the target lifter differs in lifts, bodyweight, or total, execution fails safely without deleting any row and emits a field-by-field diff summary; `--dry-run` proactively previews both exact-duplicate deduplications and differing collisions.
+  - Updated the manually approved `PARTIAL` / `MISSING_INTERNAL_IDS` execution path to run `sport80_verification.reassignments` / `split_plan.verified_reassignments`, resolve `unidentifiedCompetitions` targets by explicit `assigned_lifter_id` / `target_lifter_id` before falling back to `assigned_membership` or `split_plan.splits` indices, and respect per-card `from_lifter_id` / `lifter_id` donors and `result_id` values.
+
 - **Sport80 Homonym Verifier Database Annotation Payload & Non-Zero Exit (`scripts/production/verify-homonym-splits-sport80.js`)**:
   - Removed the non-existent `updated_at` column from the `public.admin_review_queue` update payload so live verification runs persist `evidence.sport80_verification` cleanly.
   - Added `annotationsSaved` and `annotationErrors` counters to the console summary and `__HOMONYM_VERIFY_SUMMARY_JSON__` JavaScript Object Notation (JSON) payload, exiting with code `1` whenever any database write fails (`annotationErrors > 0`).

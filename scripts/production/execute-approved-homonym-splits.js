@@ -42,10 +42,368 @@ function sanitizeAthleteName(rawName) {
     return rawName.replace(/\s*\(Person\s*\d+\)\s*$/i, '').trim();
 }
 
+const NUMERIC_COMPARISON_FIELDS = new Set([
+    'meet_id',
+    'body_weight_kg',
+    'snatch_lift_1',
+    'snatch_lift_2',
+    'snatch_lift_3',
+    'best_snatch',
+    'cj_lift_1',
+    'cj_lift_2',
+    'cj_lift_3',
+    'best_cj',
+    'total'
+]);
+
+const PERFORMANCE_COMPARISON_FIELDS = [
+    'meet_id',
+    'date',
+    'age_category',
+    'weight_class',
+    'body_weight_kg',
+    'snatch_lift_1',
+    'snatch_lift_2',
+    'snatch_lift_3',
+    'best_snatch',
+    'cj_lift_1',
+    'cj_lift_2',
+    'cj_lift_3',
+    'best_cj',
+    'total'
+];
+
+const PERFORMANCE_SELECT_COLUMNS = [
+    'result_id',
+    'lifter_id',
+    'meet_id',
+    'meet_name',
+    'date',
+    'age_category',
+    'weight_class',
+    'lifter_name',
+    'body_weight_kg',
+    'snatch_lift_1',
+    'snatch_lift_2',
+    'snatch_lift_3',
+    'best_snatch',
+    'cj_lift_1',
+    'cj_lift_2',
+    'cj_lift_3',
+    'best_cj',
+    'total',
+    'created_at'
+].join(', ');
+
+/**
+ * Detect PostgreSQL unique constraint violation on meet_results_unique_performance_key
+ */
+function isUniquePerformanceCollision(error) {
+    if (!error) return false;
+    const code = String(error.code || '');
+    const msg = String(error.message || '');
+    return code === '23505' || msg.includes('meet_results_unique_performance_key');
+}
+
+/**
+ * Normalize scorecard field values for deterministic duplicate comparison
+ */
+function normalizeComparableValue(field, value) {
+    if (value === null || value === undefined) return null;
+    const str = String(value).trim();
+    if (str === '') return null;
+
+    if (NUMERIC_COMPARISON_FIELDS.has(field)) {
+        const num = Number(str);
+        if (!Number.isNaN(num)) return num;
+    }
+
+    if (field === 'weight_class' || field === 'age_category') {
+        return str.replace(/\s+/g, ' ').toLowerCase();
+    }
+
+    return str;
+}
+
+/**
+ * Compare two usaw_meet_results rows across all core competition performance fields
+ */
+function comparePerformanceRows(sourceRow, targetRow) {
+    const diffs = [];
+    for (const field of PERFORMANCE_COMPARISON_FIELDS) {
+        const sourceVal = normalizeComparableValue(field, sourceRow?.[field]);
+        const targetVal = normalizeComparableValue(field, targetRow?.[field]);
+        if (sourceVal !== targetVal) {
+            diffs.push({
+                field,
+                donor: sourceRow?.[field] ?? null,
+                target: targetRow?.[field] ?? null
+            });
+        }
+    }
+    return {
+        isExactDuplicate: diffs.length === 0,
+        diffs
+    };
+}
+
+/**
+ * Build a compact audit snapshot of a deleted redundant scorecard row
+ */
+function buildDeletedRowSnapshot(row) {
+    return {
+        body_weight_kg: row.body_weight_kg ?? null,
+        snatch_lift_1: row.snatch_lift_1 ?? null,
+        snatch_lift_2: row.snatch_lift_2 ?? null,
+        snatch_lift_3: row.snatch_lift_3 ?? null,
+        best_snatch: row.best_snatch ?? null,
+        cj_lift_1: row.cj_lift_1 ?? null,
+        cj_lift_2: row.cj_lift_2 ?? null,
+        cj_lift_3: row.cj_lift_3 ?? null,
+        best_cj: row.best_cj ?? null,
+        total: row.total ?? null,
+        created_at: row.created_at ?? null
+    };
+}
+
+/**
+ * Check whether two rows share the same meet/date/weight_class/age_category performance key
+ */
+function sharesPerformanceKey(sourceRow, targetRow) {
+    return (
+        normalizeComparableValue('meet_id', sourceRow?.meet_id) === normalizeComparableValue('meet_id', targetRow?.meet_id) &&
+        normalizeComparableValue('date', sourceRow?.date) === normalizeComparableValue('date', targetRow?.date) &&
+        normalizeComparableValue('weight_class', sourceRow?.weight_class) === normalizeComparableValue('weight_class', targetRow?.weight_class) &&
+        normalizeComparableValue('age_category', sourceRow?.age_category) === normalizeComparableValue('age_category', targetRow?.age_category)
+    );
+}
+
+/**
+ * Format a descriptive collision error message when donor and target scorecards differ
+ */
+function formatCollisionError(move, sourceRow, candidateRows) {
+    const base = `Performance key collision reassigning result_id ${move.result_id} (lifter_id ${move.from_lifter_id} -> ${move.to_lifter_id}, meet_id ${sourceRow.meet_id}, date ${sourceRow.date || 'N/A'}, weight_class ${sourceRow.weight_class || 'N/A'})`;
+    if (!candidateRows || candidateRows.length === 0) {
+        return `${base}: unique constraint meet_results_unique_performance_key triggered, but no matching row was found on target lifter_id ${move.to_lifter_id} for meet_id ${sourceRow.meet_id}.`;
+    }
+
+    const details = candidateRows.map(targetRow => {
+        const { diffs } = comparePerformanceRows(sourceRow, targetRow);
+        const diffSummary = diffs
+            .map(d => `${d.field}: donor=${JSON.stringify(d.donor)} vs target=${JSON.stringify(d.target)}`)
+            .join(', ');
+        return `target result_id ${targetRow.result_id} differs on [${diffSummary}]`;
+    }).join('; ');
+
+    return `${base}: existing target row(s) are NOT identical (${details}). Refusing automatic deduplication; manual review required.`;
+}
+
+/**
+ * Inspect a potential or actual meet_results_unique_performance_key collision for a single move
+ */
+async function inspectPerformanceCollision(client, move) {
+    const { data: sourceRow, error: srcErr } = await client
+        .from('usaw_meet_results')
+        .select(PERFORMANCE_SELECT_COLUMNS)
+        .eq('result_id', move.result_id)
+        .maybeSingle();
+
+    if (srcErr) {
+        throw new Error(`Failed to inspect donor result_id ${move.result_id} after collision: ${srcErr.message}`);
+    }
+    if (!sourceRow) {
+        return { status: 'missing_source', sourceRow: null, exactMatch: null, conflictingRows: [] };
+    }
+
+    const { data: targetRows, error: tgtErr } = await client
+        .from('usaw_meet_results')
+        .select(PERFORMANCE_SELECT_COLUMNS)
+        .eq('lifter_id', move.to_lifter_id)
+        .eq('meet_id', sourceRow.meet_id);
+
+    if (tgtErr) {
+        throw new Error(`Failed to inspect target lifter_id ${move.to_lifter_id} for meet_id ${sourceRow.meet_id} after collision: ${tgtErr.message}`);
+    }
+
+    const candidates = targetRows || [];
+    const exactMatch = candidates.find(row => comparePerformanceRows(sourceRow, row).isExactDuplicate) || null;
+    if (exactMatch) {
+        return { status: 'exact_duplicate', sourceRow, exactMatch, conflictingRows: [] };
+    }
+
+    const keyMatches = candidates.filter(row => sharesPerformanceKey(sourceRow, row));
+    const conflictingRows = keyMatches.length > 0 ? keyMatches : candidates;
+
+    return {
+        status: conflictingRows.length > 0 ? 'differs' : 'no_collision',
+        sourceRow,
+        exactMatch: null,
+        conflictingRows
+    };
+}
+
+/**
+ * Execute (or simulate in dry-run) a single result_id reassignment with safe
+ * meet_results_unique_performance_key collision handling.
+ */
+async function applyResultReassignment(db, move, { dryRun }) {
+    if (!move.result_id || !move.to_lifter_id || Number(move.from_lifter_id) === Number(move.to_lifter_id)) {
+        return { outcome: 'skipped', meetId: move.meet_id || null, collisionRecord: null };
+    }
+
+    if (dryRun) {
+        const inspection = await inspectPerformanceCollision(db, move);
+        if (inspection.status === 'exact_duplicate') {
+            const { sourceRow, exactMatch } = inspection;
+            const collisionRecord = {
+                action: 'would_delete_exact_duplicate',
+                deleted_result_id: sourceRow.result_id,
+                retained_result_id: exactMatch.result_id,
+                from_lifter_id: move.from_lifter_id ?? sourceRow.lifter_id,
+                to_lifter_id: move.to_lifter_id,
+                meet_id: sourceRow.meet_id,
+                meet_name: sourceRow.meet_name || move.meet_name || null,
+                date: sourceRow.date || null,
+                age_category: sourceRow.age_category || null,
+                weight_class: sourceRow.weight_class || null,
+                deleted_row_snapshot: buildDeletedRowSnapshot(sourceRow)
+            };
+            console.log(`  🧹 [DRY RUN] Would delete exact duplicate result_id ${sourceRow.result_id} (lifter_id ${sourceRow.lifter_id}) — identical performance already retained on lifter_id ${move.to_lifter_id} as result_id ${exactMatch.result_id}.`);
+            return { outcome: 'deduplicated', meetId: sourceRow.meet_id || move.meet_id || null, collisionRecord };
+        }
+        if (inspection.status === 'differs' && inspection.conflictingRows.some(r => sharesPerformanceKey(inspection.sourceRow, r))) {
+            const keyConflicts = inspection.conflictingRows.filter(r => sharesPerformanceKey(inspection.sourceRow, r));
+            throw new Error(formatCollisionError(move, inspection.sourceRow, keyConflicts));
+        }
+
+        console.log(`  🎯 [DRY RUN] Would reassign result_id ${move.result_id} (Meet ${move.meet_id}, "${move.meet_name || 'N/A'}"): lifter_id ${move.from_lifter_id} -> ${move.to_lifter_id}`);
+        return { outcome: 'moved', meetId: move.meet_id || null, collisionRecord: null };
+    }
+
+    let upd = db
+        .from('usaw_meet_results')
+        .update({
+            lifter_id: move.to_lifter_id,
+            updated_at: new Date().toISOString()
+        })
+        .eq('result_id', move.result_id);
+
+    if (move.from_lifter_id != null) {
+        upd = upd.eq('lifter_id', move.from_lifter_id);
+    }
+
+    const { data: updatedRows, error: updErr } = await upd.select('result_id');
+    if (updErr) {
+        if (!isUniquePerformanceCollision(updErr)) {
+            throw new Error(`Failed to reassign result_id ${move.result_id} to lifter_id ${move.to_lifter_id}: ${updErr.message}`);
+        }
+
+        const inspection = await inspectPerformanceCollision(db, move);
+        if (inspection.status === 'exact_duplicate') {
+            const { sourceRow, exactMatch } = inspection;
+            let delQuery = db
+                .from('usaw_meet_results')
+                .delete()
+                .eq('result_id', move.result_id);
+
+            if (move.from_lifter_id != null) {
+                delQuery = delQuery.eq('lifter_id', move.from_lifter_id);
+            }
+
+            const { data: deletedRows, error: delErr } = await delQuery.select('result_id');
+            if (delErr) {
+                throw new Error(`Failed to delete exact duplicate result_id ${move.result_id} after collision with result_id ${exactMatch.result_id}: ${delErr.message}`);
+            }
+            if (!deletedRows || deletedRows.length === 0) {
+                throw new Error(`Expected to delete exact duplicate result_id ${move.result_id} on lifter_id ${move.from_lifter_id}, but 0 rows were deleted.`);
+            }
+
+            const collisionRecord = {
+                action: 'deleted_exact_duplicate',
+                deleted_result_id: sourceRow.result_id,
+                retained_result_id: exactMatch.result_id,
+                from_lifter_id: move.from_lifter_id ?? sourceRow.lifter_id,
+                to_lifter_id: move.to_lifter_id,
+                meet_id: sourceRow.meet_id,
+                meet_name: sourceRow.meet_name || move.meet_name || null,
+                date: sourceRow.date || null,
+                age_category: sourceRow.age_category || null,
+                weight_class: sourceRow.weight_class || null,
+                deleted_row_snapshot: buildDeletedRowSnapshot(sourceRow)
+            };
+            console.log(`  🧹 Deleted exact duplicate result_id ${sourceRow.result_id} (lifter_id ${sourceRow.lifter_id}); identical performance retained on lifter_id ${move.to_lifter_id} as result_id ${exactMatch.result_id}.`);
+            return { outcome: 'deduplicated', meetId: sourceRow.meet_id || move.meet_id || null, collisionRecord };
+        }
+
+        if (inspection.status === 'missing_source') {
+            throw new Error(`Collision reported reassigning result_id ${move.result_id} to lifter_id ${move.to_lifter_id}, but donor result_id ${move.result_id} could not be found for verification.`);
+        }
+
+        throw new Error(formatCollisionError(move, inspection.sourceRow, inspection.conflictingRows));
+    }
+
+    const updatedCount = updatedRows ? updatedRows.length : 0;
+    if (updatedCount > 0) {
+        console.log(`  🎯 Reassigned result_id ${move.result_id} (Meet ${move.meet_id}): lifter_id ${move.from_lifter_id} -> ${move.to_lifter_id}`);
+        return { outcome: 'moved', meetId: move.meet_id || null, collisionRecord: null };
+    }
+
+    console.log(`  ℹ️  Result #${move.result_id} already attributed to lifter_id ${move.to_lifter_id} (or moved earlier); 0 rows changed.`);
+    return { outcome: 'skipped', meetId: null, collisionRecord: null };
+}
+
+/**
+ * Resolve the target lifter_id for a triaged unidentifiedCompetition card.
+ * Prefers explicit assigned_lifter_id / target_lifter_id over legacy
+ * membershipNumber and split_plan.splits array indices.
+ */
+function resolveTriagedCardTarget(card, splitPlan, targetLifterIds) {
+    const rawExplicit = card.assigned_lifter_id ?? card.target_lifter_id;
+    const explicitLifterId = rawExplicit != null && rawExplicit !== '' ? Number(rawExplicit) : null;
+    if (Number.isInteger(explicitLifterId) && explicitLifterId > 0) {
+        const matchedIndex = targetLifterIds.findIndex(id => Number(id) === explicitLifterId);
+        return { targetId: explicitLifterId, splitIndex: matchedIndex, resolvedBy: 'lifter_id' };
+    }
+
+    const splits = Array.isArray(splitPlan?.splits) ? splitPlan.splits : [];
+    let assignedSplitIndex = -1;
+    let resolvedBy = null;
+
+    if (card.assigned_membership) {
+        const targetMem = String(card.assigned_membership).trim();
+        assignedSplitIndex = splits.findIndex(
+            s => s.membershipNumber && String(s.membershipNumber).trim() === targetMem
+        );
+        if (assignedSplitIndex >= 0) resolvedBy = 'membership_number';
+    }
+
+    if (assignedSplitIndex === -1) {
+        if (typeof card.assigned_to === 'number' && card.assigned_to >= 0 && card.assigned_to < splits.length) {
+            assignedSplitIndex = card.assigned_to;
+            resolvedBy = 'assigned_to';
+        } else if (typeof card.assigned_person === 'number' && card.assigned_person >= 1 && card.assigned_person <= splits.length) {
+            assignedSplitIndex = card.assigned_person - 1;
+            resolvedBy = 'assigned_person';
+        }
+    }
+
+    if (assignedSplitIndex >= 0) {
+        return {
+            targetId: targetLifterIds[assignedSplitIndex],
+            splitIndex: assignedSplitIndex,
+            resolvedBy
+        };
+    }
+
+    return { targetId: null, splitIndex: -1, resolvedBy: null };
+}
+
 /**
  * Execute a single approved split plan
  */
-async function executeSplit(queueItem) {
+async function executeSplit(queueItem, options = {}) {
+    const db = options.supabaseClient || supabase;
+    const dryRun = typeof options.dryRun === 'boolean' ? options.dryRun : isDryRun;
     const queueId = queueItem.id;
     const collapsedLifterId = typeof queueItem.primary_entity_id === 'number' ? queueItem.primary_entity_id : 0;
     const evidence = queueItem.evidence || {};
@@ -69,12 +427,14 @@ async function executeSplit(queueItem) {
         console.log(`   Verification Status:  ${sport80Verification.status}`);
         console.log(`   Exact Reassignments:  ${reassignments.length}`);
         console.log(`   Approved By:          ${queueItem.resolved_by || 'Admin'}`);
-        console.log(`   Mode:                 ${isDryRun ? 'DRY-RUN (Simulate Only)' : 'LIVE EXECUTION'}`);
+        console.log(`   Mode:                 ${dryRun ? 'DRY-RUN (Simulate Only)' : 'LIVE EXECUTION'}`);
         console.log(`================================================================`);
 
         const involvedLifterIds = new Set();
         const affectedMeetIds = new Set();
+        const deduplicatedCollisions = [];
         let movedCount = 0;
+        let deduplicatedCount = 0;
         let skippedCount = 0;
 
         for (const sib of sport80Verification.siblings || []) {
@@ -84,54 +444,30 @@ async function executeSplit(queueItem) {
         }
 
         for (const move of reassignments) {
-            if (!move.result_id || !move.to_lifter_id || Number(move.from_lifter_id) === Number(move.to_lifter_id)) {
-                skippedCount++;
-                continue;
-            }
             if (typeof move.from_lifter_id === 'number' && move.from_lifter_id > 0) involvedLifterIds.add(move.from_lifter_id);
             if (typeof move.to_lifter_id === 'number' && move.to_lifter_id > 0) involvedLifterIds.add(move.to_lifter_id);
 
-            if (isDryRun) {
+            const res = await applyResultReassignment(db, move, { dryRun });
+            if (res.outcome === 'moved') {
                 movedCount++;
-                if (move.meet_id) affectedMeetIds.add(move.meet_id);
-                console.log(`  🎯 [DRY RUN] Would reassign result_id ${move.result_id} (Meet ${move.meet_id}, "${move.meet_name || 'N/A'}"): lifter_id ${move.from_lifter_id} -> ${move.to_lifter_id}`);
+                if (res.meetId) affectedMeetIds.add(res.meetId);
+            } else if (res.outcome === 'deduplicated') {
+                deduplicatedCount++;
+                if (res.meetId) affectedMeetIds.add(res.meetId);
+                if (res.collisionRecord) deduplicatedCollisions.push(res.collisionRecord);
             } else {
-                let upd = supabase
-                    .from('usaw_meet_results')
-                    .update({
-                        lifter_id: move.to_lifter_id,
-                        updated_at: new Date().toISOString()
-                    })
-                    .eq('result_id', move.result_id);
-
-                if (move.from_lifter_id != null) {
-                    upd = upd.eq('lifter_id', move.from_lifter_id);
-                }
-
-                const { data: updatedRows, error: updErr } = await upd.select('result_id');
-                if (updErr) {
-                    throw new Error(`Failed to reassign result_id ${move.result_id} to lifter_id ${move.to_lifter_id}: ${updErr.message}`);
-                }
-                const updatedCount = updatedRows ? updatedRows.length : 0;
-                if (updatedCount > 0) {
-                    movedCount += updatedCount;
-                    if (move.meet_id) affectedMeetIds.add(move.meet_id);
-                    console.log(`  🎯 Reassigned result_id ${move.result_id} (Meet ${move.meet_id}): lifter_id ${move.from_lifter_id} -> ${move.to_lifter_id}`);
-                } else {
-                    skippedCount++;
-                    console.log(`  ℹ️  Result #${move.result_id} already attributed to lifter_id ${move.to_lifter_id} (or moved earlier); 0 rows changed.`);
-                }
+                skippedCount++;
             }
         }
 
         const uniqueLifterIds = Array.from(involvedLifterIds);
-        if (!isDryRun && movedCount > 0 && uniqueLifterIds.length > 0) {
+        if (!dryRun && (movedCount > 0 || deduplicatedCount > 0) && uniqueLifterIds.length > 0) {
             const queueRows = uniqueLifterIds.map(lid => ({
                 federation: 'usaw',
                 entity_id: lid,
                 enqueued_at: new Date().toISOString()
             }));
-            const { error: qErr } = await supabase
+            const { error: qErr } = await db
                 .from('athlete_shard_queue')
                 .upsert(queueRows, { onConflict: 'federation,entity_id' });
             if (qErr) {
@@ -141,8 +477,8 @@ async function executeSplit(queueItem) {
             }
         }
 
-        if (!isDryRun && affectedMeetIds.size > 0) {
-            const meetEnq = await enqueueMeetShards(supabase, 'usaw', Array.from(affectedMeetIds));
+        if (!dryRun && affectedMeetIds.size > 0) {
+            const meetEnq = await enqueueMeetShards(db, 'usaw', Array.from(affectedMeetIds));
             if (meetEnq.enqueued > 0) {
                 console.log(`  📢 Enqueued ${meetEnq.enqueued} meet ID(s) to public.meet_shard_queue.`);
             }
@@ -154,14 +490,16 @@ async function executeSplit(queueItem) {
             verification_status: sport80Verification.status,
             reassignments_requested: reassignments.length,
             reassignments_applied: movedCount,
+            reassignments_deduplicated: deduplicatedCount,
             reassignments_already_current: skippedCount,
-            involved_lifter_ids: uniqueLifterIds
+            involved_lifter_ids: uniqueLifterIds,
+            ...(deduplicatedCollisions.length > 0 ? { deduplicated_collisions: deduplicatedCollisions } : {})
         };
 
-        if (isDryRun) {
+        if (dryRun) {
             console.log(`  🔄 [DRY RUN] Simulated Sport80-verified execution summary:\n`, JSON.stringify(summaryPayload, null, 2));
         } else {
-            const { error: resErr } = await supabase
+            const { error: resErr } = await db
                 .from('admin_review_queue')
                 .update({
                     status: 'RESOLVED',
@@ -196,12 +534,17 @@ async function executeSplit(queueItem) {
     console.log(`   Anchor Lifter ID:     ${donorLifterId || 'Unresolved'}`);
     console.log(`   Distinct Persons:     ${splitPlan.splits.length}`);
     console.log(`   Approved By:          ${queueItem.resolved_by || 'Admin'}`);
-    console.log(`   Mode:                 ${isDryRun ? 'DRY-RUN (Simulate Only)' : 'LIVE EXECUTION'}`);
+    console.log(`   Mode:                 ${dryRun ? 'DRY-RUN (Simulate Only)' : 'LIVE EXECUTION'}`);
     console.log(`================================================================`);
 
     const targetLifterIds = [];
     const executionDetails = [];
     const affectedMeetIds = new Set();
+    const extraInvolvedLifterIds = new Set();
+    const deduplicatedCollisions = [];
+    const processedResultIds = new Set();
+    let verifiedReassignmentsApplied = 0;
+    let deduplicatedCount = 0;
 
     // Step 1: Resolve or provision distinct usaw_lifters records for Persons 1..N
     for (let i = 0; i < splitPlan.splits.length; i++) {
@@ -217,7 +560,7 @@ async function executeSplit(queueItem) {
 
             // Fallback: Check if usaw_lifters already has a record for Person 1
             if (!targetId && memNum) {
-                const { data: lookup1 } = await supabase
+                const { data: lookup1 } = await db
                     .from('usaw_lifters')
                     .select('lifter_id')
                     .eq('athlete_name', originalAthleteName)
@@ -233,8 +576,8 @@ async function executeSplit(queueItem) {
                 targetId = donorLifterId;
             }
 
-            if (targetId && memNum && !isDryRun) {
-                await supabase
+            if (targetId && memNum && !dryRun) {
+                await db
                     .from('usaw_lifters')
                     .update({
                         membership_number: memNum,
@@ -245,10 +588,10 @@ async function executeSplit(queueItem) {
             }
 
             if (!targetId) {
-                if (isDryRun) {
+                if (dryRun) {
                     targetId = 'SIMULATED_NEW_LIFTER_P1';
                 } else {
-                    const { data: insertRes1, error: insertErr1 } = await supabase
+                    const { data: insertRes1, error: insertErr1 } = await db
                         .from('usaw_lifters')
                         .insert({
                             athlete_name: originalAthleteName,
@@ -271,7 +614,7 @@ async function executeSplit(queueItem) {
         } else {
             // Person 2..N: Check if an existing row matches this person, or insert a new one
             if (!targetId && memNum) {
-                const { data: lookup } = await supabase
+                const { data: lookup } = await db
                     .from('usaw_lifters')
                     .select('lifter_id')
                     .eq('athlete_name', originalAthleteName)
@@ -286,11 +629,11 @@ async function executeSplit(queueItem) {
 
             // If no record exists yet for Person N, insert a new usaw_lifters row
             if (!targetId) {
-                if (isDryRun) {
+                if (dryRun) {
                     targetId = `SIMULATED_NEW_LIFTER_P${i + 1}`;
                     console.log(`  👤 Person ${i + 1} (Index ${i}): [DRY RUN] Would create new usaw_lifters row for Member #: ${memNum || 'N/A'}`);
                 } else {
-                    const { data: insertRes, error: insertErr } = await supabase
+                    const { data: insertRes, error: insertErr } = await db
                         .from('usaw_lifters')
                         .insert({
                             athlete_name: originalAthleteName,
@@ -332,11 +675,11 @@ async function executeSplit(queueItem) {
                 continue;
             }
 
-            if (isDryRun) {
+            if (dryRun) {
                 executionDetails[i].confirmed_meets_reassigned = competitions.length;
                 console.log(`  📦 Person ${i + 1} (lifter_id: ${targetId}): [DRY RUN] Would reassign ${competitions.length} confirmed meet results from donor ${donorLifterId || 'anchor'}.`);
             } else {
-                let updateQuery = supabase
+                let updateQuery = db
                     .from('usaw_meet_results')
                     .update({
                         lifter_id: targetId,
@@ -360,96 +703,155 @@ async function executeSplit(queueItem) {
         }
     }
 
-    // Step 3: Reassign triaged scorecards from unidentifiedCompetitions
+    // Step 2.5: Execute Sport80-verified exact result_id reassignments on manually approved PARTIAL / MISSING_INTERNAL_IDS tickets
+    const verifiedMoves = Array.isArray(sport80Verification?.reassignments)
+        ? sport80Verification.reassignments
+        : (Array.isArray(splitPlan.verified_reassignments) ? splitPlan.verified_reassignments : []);
+
+    for (const move of verifiedMoves) {
+        if (!move || !move.result_id || !move.to_lifter_id) continue;
+        if (typeof move.from_lifter_id === 'number' && move.from_lifter_id > 0) extraInvolvedLifterIds.add(move.from_lifter_id);
+        if (typeof move.to_lifter_id === 'number' && move.to_lifter_id > 0) extraInvolvedLifterIds.add(move.to_lifter_id);
+
+        const res = await applyResultReassignment(db, move, { dryRun });
+        processedResultIds.add(Number(move.result_id));
+        if (res.outcome === 'moved') {
+            verifiedReassignmentsApplied++;
+            if (res.meetId) affectedMeetIds.add(res.meetId);
+        } else if (res.outcome === 'deduplicated') {
+            deduplicatedCount++;
+            if (res.meetId) affectedMeetIds.add(res.meetId);
+            if (res.collisionRecord) deduplicatedCollisions.push(res.collisionRecord);
+        }
+    }
+
+    // Step 3: Reassign triaged scorecards from unidentifiedCompetitions (lifter_id-first & multi-donor safe)
     const unidentifiedCompetitions = splitPlan.unidentifiedCompetitions || [];
     let triagedTotalMoved = 0;
 
     for (const card of unidentifiedCompetitions) {
-        let assignedSplitIndex = -1;
+        const { targetId, splitIndex } = resolveTriagedCardTarget(card, splitPlan, targetLifterIds);
 
-        // Resolve by assigned_membership first
-        if (card.assigned_membership) {
-            const targetMem = String(card.assigned_membership).trim();
-            assignedSplitIndex = splitPlan.splits.findIndex(
-                s => s.membershipNumber && String(s.membershipNumber).trim() === targetMem
-            );
-        }
-
-        // Fallback to assigned_to (0-based) or assigned_person (1-based)
-        if (assignedSplitIndex === -1) {
-            if (typeof card.assigned_to === 'number' && card.assigned_to >= 0 && card.assigned_to < splitPlan.splits.length) {
-                assignedSplitIndex = card.assigned_to;
-            } else if (typeof card.assigned_person === 'number' && card.assigned_person >= 1 && card.assigned_person <= splitPlan.splits.length) {
-                assignedSplitIndex = card.assigned_person - 1;
-            }
-        }
-
-        if (assignedSplitIndex >= 0) {
-            const targetId = targetLifterIds[assignedSplitIndex];
-            const meetId = card.meet_id;
-            const meetDate = card.date || null;
-
-            if (targetId === donorLifterId) {
-                if (isDryRun) {
-                    console.log(`  🎯 [DRY RUN] Scorecard Meet ${meetId} assigned to anchor Person ${assignedSplitIndex + 1} (lifter_id: ${targetId}); no movement required.`);
-                } else {
-                    console.log(`  🎯 Scorecard Meet ${meetId} assigned to anchor Person ${assignedSplitIndex + 1} (lifter_id: ${targetId}); retained on anchor.`);
-                }
-                executionDetails[assignedSplitIndex].triaged_meets_reassigned += 1;
-                triagedTotalMoved += 1;
-                continue;
-            }
-
-            if (isDryRun) {
-                executionDetails[assignedSplitIndex].triaged_meets_reassigned += 1;
-                triagedTotalMoved += 1;
-                console.log(`  🎯 [DRY RUN] Would reassign scorecard Meet ${meetId} (${meetDate || 'No Date'}) to Person ${assignedSplitIndex + 1} (lifter_id: ${targetId}) from donor ${donorLifterId || 'anchor'}`);
-            } else {
-                let query = supabase
-                    .from('usaw_meet_results')
-                    .update({
-                        lifter_id: targetId,
-                        updated_at: new Date().toISOString()
-                    })
-                    .eq('meet_id', meetId);
-
-                if (donorLifterId) {
-                    query = query.eq('lifter_id', donorLifterId);
-                } else {
-                    query = query.ilike('lifter_name', originalAthleteName);
-                }
-
-                if (meetDate) {
-                    query = query.eq('date', meetDate);
-                }
-
-                const { data: updatedCard, error: cardErr } = await query.select('result_id');
-                if (cardErr) {
-                    console.warn(`  ⚠️ Error reassigning scorecard Meet ${meetId}: ${cardErr.message}`);
-                } else {
-                    const movedCount = updatedCard ? updatedCard.length : 0;
-                    if (movedCount > 0 && meetId) affectedMeetIds.add(meetId);
-                    executionDetails[assignedSplitIndex].triaged_meets_reassigned += movedCount;
-                    triagedTotalMoved += movedCount;
-                    console.log(`  🎯 Reassigned ${movedCount} scorecard(s) for Meet ${meetId} (${meetDate || 'No Date'}) to Person ${assignedSplitIndex + 1} (lifter_id: ${targetId})`);
-                }
-            }
-        } else {
+        if (!targetId) {
             console.warn(`  ⚠️ Scorecard Meet ${card.meet_id} had no valid person assignment; left on anchor lifter_id ${donorLifterId || collapsedLifterId}.`);
+            continue;
+        }
+
+        const rawCardDonor = card.from_lifter_id ?? card.lifter_id;
+        const cardDonorId = (rawCardDonor != null && Number(rawCardDonor) > 0)
+            ? Number(rawCardDonor)
+            : donorLifterId;
+        const meetId = card.meet_id;
+        const meetDate = card.date || null;
+
+        if (typeof cardDonorId === 'number' && cardDonorId > 0) extraInvolvedLifterIds.add(cardDonorId);
+        if (typeof targetId === 'number' && targetId > 0) extraInvolvedLifterIds.add(targetId);
+
+        if (card.result_id && processedResultIds.has(Number(card.result_id))) {
+            continue;
+        }
+
+        if (cardDonorId && Number(targetId) === Number(cardDonorId)) {
+            if (dryRun) {
+                console.log(`  🎯 [DRY RUN] Scorecard Meet ${meetId} already on target lifter_id ${targetId}; no movement required.`);
+            } else {
+                console.log(`  🎯 Scorecard Meet ${meetId} already on target lifter_id ${targetId}; retained in place.`);
+            }
+            if (splitIndex >= 0) executionDetails[splitIndex].triaged_meets_reassigned += 1;
+            triagedTotalMoved += 1;
+            continue;
+        }
+
+        if (card.result_id) {
+            const res = await applyResultReassignment(db, {
+                result_id: card.result_id,
+                from_lifter_id: cardDonorId,
+                to_lifter_id: targetId,
+                meet_id: meetId,
+                meet_name: card.meet_name || null
+            }, { dryRun });
+            processedResultIds.add(Number(card.result_id));
+
+            if (res.outcome === 'moved') {
+                if (res.meetId) affectedMeetIds.add(res.meetId);
+                if (splitIndex >= 0) executionDetails[splitIndex].triaged_meets_reassigned += 1;
+                triagedTotalMoved += 1;
+            } else if (res.outcome === 'deduplicated') {
+                deduplicatedCount++;
+                if (res.meetId) affectedMeetIds.add(res.meetId);
+                if (res.collisionRecord) deduplicatedCollisions.push(res.collisionRecord);
+                if (splitIndex >= 0) executionDetails[splitIndex].triaged_meets_reassigned += 1;
+                triagedTotalMoved += 1;
+            }
+            continue;
+        }
+
+        // Legacy fallback when card.result_id is absent: resolve matching rows by (meet_id, donor, date)
+        let lookupQuery = db
+            .from('usaw_meet_results')
+            .select('result_id, lifter_id, meet_id, meet_name')
+            .eq('meet_id', meetId);
+
+        if (cardDonorId) {
+            lookupQuery = lookupQuery.eq('lifter_id', cardDonorId);
+        } else {
+            lookupQuery = lookupQuery.ilike('lifter_name', originalAthleteName);
+        }
+
+        if (meetDate) {
+            lookupQuery = lookupQuery.eq('date', meetDate);
+        }
+
+        const { data: matchedRows, error: lookupErr } = await lookupQuery;
+        if (lookupErr) {
+            throw new Error(`Failed to look up scorecards for Meet ${meetId} (${meetDate || 'No Date'}): ${lookupErr.message}`);
+        }
+
+        const rowsToMove = (matchedRows || []).filter(r => !processedResultIds.has(Number(r.result_id)));
+        if (rowsToMove.length === 0) {
+            console.log(`  ℹ️  No donor scorecard found for Meet ${meetId} (${meetDate || 'No Date'}) on lifter_id ${cardDonorId || 'anchor'}; 0 rows changed.`);
+            continue;
+        }
+
+        for (const row of rowsToMove) {
+            const res = await applyResultReassignment(db, {
+                result_id: row.result_id,
+                from_lifter_id: row.lifter_id,
+                to_lifter_id: targetId,
+                meet_id: row.meet_id || meetId,
+                meet_name: row.meet_name || card.meet_name || null
+            }, { dryRun });
+            processedResultIds.add(Number(row.result_id));
+
+            if (res.outcome === 'moved') {
+                if (res.meetId) affectedMeetIds.add(res.meetId);
+                if (splitIndex >= 0) executionDetails[splitIndex].triaged_meets_reassigned += 1;
+                triagedTotalMoved += 1;
+            } else if (res.outcome === 'deduplicated') {
+                deduplicatedCount++;
+                if (res.meetId) affectedMeetIds.add(res.meetId);
+                if (res.collisionRecord) deduplicatedCollisions.push(res.collisionRecord);
+                if (splitIndex >= 0) executionDetails[splitIndex].triaged_meets_reassigned += 1;
+                triagedTotalMoved += 1;
+            }
         }
     }
 
     // Step 4: Enqueue all affected lifter_ids into public.athlete_shard_queue
-    const allInvolvedIds = [...targetLifterIds, donorLifterId].filter(id => typeof id === 'number' && id > 0);
+    const allInvolvedIds = [
+        ...targetLifterIds,
+        donorLifterId,
+        ...Array.from(extraInvolvedLifterIds)
+    ].filter(id => typeof id === 'number' && id > 0);
     const uniqueLifterIds = Array.from(new Set(allInvolvedIds));
-    if (!isDryRun && uniqueLifterIds.length > 0) {
+    if (!dryRun && uniqueLifterIds.length > 0) {
         const queueRows = uniqueLifterIds.map(lid => ({
             federation: 'usaw',
             entity_id: lid,
             enqueued_at: new Date().toISOString()
         }));
 
-        const { error: qErr } = await supabase
+        const { error: qErr } = await db
             .from('athlete_shard_queue')
             .upsert(queueRows, { onConflict: 'federation,entity_id' });
 
@@ -460,8 +862,8 @@ async function executeSplit(queueItem) {
         }
     }
 
-    if (!isDryRun && affectedMeetIds.size > 0) {
-        const meetEnq = await enqueueMeetShards(supabase, 'usaw', Array.from(affectedMeetIds));
+    if (!dryRun && affectedMeetIds.size > 0) {
+        const meetEnq = await enqueueMeetShards(db, 'usaw', Array.from(affectedMeetIds));
         if (meetEnq.enqueued > 0) {
             console.log(`  📢 Enqueued ${meetEnq.enqueued} meet ID(s) to public.meet_shard_queue for static meet shard generation.`);
         }
@@ -473,11 +875,15 @@ async function executeSplit(queueItem) {
         collapsed_lifter_id: collapsedLifterId,
         donor_lifter_id: donorLifterId,
         distinct_persons_count: splitPlan.splits.length,
+        verified_reassignments_applied: verifiedReassignmentsApplied,
         triaged_meets_reassigned: triagedTotalMoved,
-        persons: executionDetails
+        reassignments_deduplicated: deduplicatedCount,
+        involved_lifter_ids: uniqueLifterIds,
+        persons: executionDetails,
+        ...(deduplicatedCollisions.length > 0 ? { deduplicated_collisions: deduplicatedCollisions } : {})
     };
 
-    if (isDryRun) {
+    if (dryRun) {
         console.log(`  🔄 [DRY RUN] Simulated execution summary:\n`, JSON.stringify(summaryPayload, null, 2));
     } else {
         const updatedEvidence = {
@@ -485,7 +891,7 @@ async function executeSplit(queueItem) {
             execution_summary: summaryPayload
         };
 
-        const { error: resErr } = await supabase
+        const { error: resErr } = await db
             .from('admin_review_queue')
             .update({
                 status: 'RESOLVED',
@@ -574,4 +980,12 @@ if (require.main === module) {
     main();
 }
 
-module.exports = { executeSplit };
+module.exports = {
+    executeSplit,
+    applyResultReassignment,
+    resolveTriagedCardTarget,
+    isUniquePerformanceCollision,
+    comparePerformanceRows,
+    buildDeletedRowSnapshot,
+    sharesPerformanceKey
+};
