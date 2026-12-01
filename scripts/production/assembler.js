@@ -842,6 +842,38 @@ async function generateAthlete(params, externalClient = null) {
         if (res.rows.length === 0) return { success: false, message: 'Lifter not found' };
 
         const row = res.rows[0];
+
+        const deleteShardFile = (type, id) => {
+            if (id === null || id === undefined || id === '') return 0;
+            const idStr = id.toString().trim();
+            if (!idStr) return 0;
+            const shard = idStr.slice(-2).padStart(2, '0');
+            const file = path.join(OUTPUT_DIR, type, shard, `${idStr}.json.gz`);
+            try {
+                if (fs.existsSync(file)) {
+                    fs.unlinkSync(file);
+                    return 1;
+                }
+            } catch (unlinkErr) {
+                console.warn(`[ASSEMBLER] Could not delete stale shard ${file}: ${unlinkErr.message}`);
+            }
+            return 0;
+        };
+
+        const hasLiveProfile = Boolean(row.usaw_internal_id || row.prime_iwf_db_id || row.prime_owlcms_id);
+        if (!hasLiveProfile) {
+            let shardsDeleted = 0;
+            if (usaw_lifter_id) shardsDeleted += deleteShardFile('internal', usaw_lifter_id);
+            if (iwf_id) shardsDeleted += deleteShardFile('iwf', iwf_id);
+            if (owlcms_id) shardsDeleted += deleteShardFile('owlcms', owlcms_id);
+            return {
+                success: true,
+                shards_written: 0,
+                shards_deleted: shardsDeleted,
+                deleted: true,
+                message: 'Lifter not found; stale shard removed if present'
+            };
+        }
         const usawRes = row.usaw_results || [];
         const iwfRes = row.iwf_results || [];
         const owlcmsRes = row.owlcms_results || [];

@@ -77,10 +77,12 @@ async function drainAthleteShardQueue() {
 
                     try {
                         const result = await generateAthlete(params, client);
-                        if (result && result.success) {
+                        if (result && result.deleted) {
+                            console.log(`[OUTBOX] 🗑️ Removed ${result.shards_deleted || 0} stale shard(s) for deleted ${federation.toUpperCase()} ID: ${entity_id}`);
+                        } else if (result && result.success) {
                             console.log(`[OUTBOX] ✅ Compiled shard for ${federation.toUpperCase()} ID: ${entity_id}`);
                         } else {
-                            console.warn(`[OUTBOX] ⚠️ Shard build failed for ${federation.toUpperCase()} ID ${entity_id}: ${result?.error || 'Unknown error'}`);
+                            console.warn(`[OUTBOX] ⚠️ Shard build failed for ${federation.toUpperCase()} ID ${entity_id}: ${result?.error || result?.message || 'Unknown error'}`);
                         }
                     } catch (compileErr) {
                         console.error(`[OUTBOX] ❌ Error compiling shard for ${federation.toUpperCase()} ID ${entity_id}:`, compileErr.message);
