@@ -71,6 +71,10 @@ class UnifiedSession {
         this.failed = 0;
         this.skipped = 0;
         this.completedWithoutMetadata = 0;
+        this.reassigned = 0;
+        this.duplicatesDeleted = 0;
+        this.profilesDeleted = 0;
+        this.decontaminationActions = [];
         this.startTime = Date.now();
         this.errors = [];
         this.results = [];

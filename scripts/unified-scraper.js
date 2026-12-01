@@ -190,6 +190,16 @@ Mode: gaps
             session.complete();
             this.logger.info(`Session completed in ${session.getDuration()}ms`);
             this.logger.info(`Stats: Completed=${session.completed}, Partial(No Metadata)=${session.completedWithoutMetadata}, Failed=${session.failed}, Skipped=${session.skipped}`);
+            const hasDecontamination = (session.reassigned || 0) > 0
+                || (session.duplicatesDeleted || 0) > 0
+                || (session.profilesDeleted || 0) > 0
+                || (session.decontaminationActions && session.decontaminationActions.length > 0);
+            if (hasDecontamination) {
+                this.logger.info(`Decontamination: Reassigned=${session.reassigned || 0}, DuplicatesDeleted=${session.duplicatesDeleted || 0}, ProfilesDeleted=${session.profilesDeleted || 0}`);
+                for (const action of (session.decontaminationActions || [])) {
+                    this.logger.info(`  - ${action}`);
+                }
+            }
             console.log(''); // Ensure final newline for visual separation
 
         } catch (error) {

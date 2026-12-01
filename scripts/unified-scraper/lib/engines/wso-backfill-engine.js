@@ -119,9 +119,13 @@ class WsoBackfillEngine {
                             }
 
                             // DECONTAMINATION: Check if the verified lifter matches the current result's lifter_id
+                            let resultDeleted = false;
                             if (result.lifter_id && lifter.lifter_id && result.lifter_id !== lifter.lifter_id) {
                                 if (this.config.dryRun) {
                                     this.logger.info(`  [DRY RUN] Would reassign result ${result.result_id} from Lifter ${result.lifter_id} to Verified Lifter ${lifter.lifter_id} (and clean up conflicts/phantom lifter if empty)`);
+                                    if (session.decontaminationActions) {
+                                        session.decontaminationActions.push(`[DRY RUN] ${result.lifter_name} (Meet ${result.meet_id}): Would reassign result ${result.result_id} (Lifter ${result.lifter_id} -> Verified Lifter ${lifter.lifter_id}) and clean up conflicts/empty profile`);
+                                    }
                                 } else {
                                     this.logger.info(`  ♻️ Decontamination: Reassigning result ${result.result_id} from Lifter ${result.lifter_id} to Verified Lifter ${lifter.lifter_id}`);
 
@@ -147,6 +151,11 @@ class WsoBackfillEngine {
                                             } else {
                                                 this.logger.info(`  ✅ Redundant result deleted.`);
                                                 cleanupNeeded = true;
+                                                resultDeleted = true;
+                                                session.duplicatesDeleted = (session.duplicatesDeleted || 0) + 1;
+                                                if (session.decontaminationActions) {
+                                                    session.decontaminationActions.push(`${result.lifter_name} (Meet ${result.meet_id}): Deleted redundant result ${result.result_id} (Lifter ${result.lifter_id} -> Verified Lifter ${lifter.lifter_id})`);
+                                                }
                                             }
                                         } else {
                                             this.logger.error(`  ❌ Failed to reassign lifter: ${reassignmentError.message}`);
@@ -154,6 +163,10 @@ class WsoBackfillEngine {
                                     } else {
                                         this.logger.info(`  ✅ Result reassigned successfully`);
                                         cleanupNeeded = true;
+                                        session.reassigned = (session.reassigned || 0) + 1;
+                                        if (session.decontaminationActions) {
+                                            session.decontaminationActions.push(`${result.lifter_name} (Meet ${result.meet_id}): Reassigned result ${result.result_id} (Lifter ${result.lifter_id} -> Verified Lifter ${lifter.lifter_id})`);
+                                        }
                                     }
 
                                     if (cleanupNeeded) {
@@ -176,12 +189,21 @@ class WsoBackfillEngine {
                                                 this.logger.error(`  ❌ Failed to delete duplicate entry: ${deleteError.message}`);
                                             } else {
                                                 this.logger.info(`  ✅ Duplicate profile ${oldLifterId} erased successfully.`);
+                                                session.profilesDeleted = (session.profilesDeleted || 0) + 1;
+                                                if (session.decontaminationActions) {
+                                                    session.decontaminationActions.push(`${result.lifter_name}: Deleted empty duplicate profile Lifter ${oldLifterId}`);
+                                                }
                                             }
                                         } else {
                                             this.logger.info(`  ℹ️ Lifter ${oldLifterId} still has ${count} results. Keeping record.`);
                                         }
                                     }
                                 }
+                            }
+
+                            if (resultDeleted) {
+                                success = true;
+                                break;
                             }
 
                             // Check metadata for gender to infer category if unknown
@@ -292,6 +314,9 @@ class WsoBackfillEngine {
                             if (this.config.dryRun) {
                                 this.logger.info(`  [DRY RUN] Would create new usaw_lifters record for "${result.lifter_name}" (internal_id: ${newInternalId}, membership_number: ${memNum || 'null'})`);
                                 this.logger.info(`  [DRY RUN] Would reassign result ${result.result_id} from Lifter ${result.lifter_id} to new lifter and update metadata: ${Object.keys(metadataUpdate).join(', ') || 'none'}`);
+                                if (session.decontaminationActions) {
+                                    session.decontaminationActions.push(`[DRY RUN] ${result.lifter_name} (Meet ${result.meet_id}): Would create new lifter (internal_id ${newInternalId}) and reassign result ${result.result_id} from Lifter ${result.lifter_id}`);
+                                }
                                 success = true;
                                 session.completed++;
                             } else {
@@ -319,6 +344,10 @@ class WsoBackfillEngine {
                                         this.logger.error(`  ❌ Failed to reassign/enrich result ${result.result_id} to Lifter #${createdLifter.lifter_id}: ${resUpdErr.message}`);
                                     } else {
                                         this.logger.info(`  ✅ Reassigned result ${result.result_id} from Lifter ${result.lifter_id} -> Lifter #${createdLifter.lifter_id} and applied metadata (${Object.keys(metadataUpdate).join(', ') || 'none'})`);
+                                        session.reassigned = (session.reassigned || 0) + 1;
+                                        if (session.decontaminationActions) {
+                                            session.decontaminationActions.push(`${result.lifter_name} (Meet ${result.meet_id}): Reassigned result ${result.result_id} (Lifter ${result.lifter_id} -> New Lifter ${createdLifter.lifter_id})`);
+                                        }
                                         if (result.lifter_id && result.lifter_id !== createdLifter.lifter_id) {
                                             const { count } = await this.supabase
                                                 .from('usaw_meet_results')
@@ -333,6 +362,10 @@ class WsoBackfillEngine {
                                                     this.logger.error(`  ❌ Failed to delete orphaned lifter ${result.lifter_id}: ${delErr.message}`);
                                                 } else {
                                                     this.logger.info(`  🗑️ Deleted orphaned duplicate profile Lifter #${result.lifter_id}`);
+                                                    session.profilesDeleted = (session.profilesDeleted || 0) + 1;
+                                                    if (session.decontaminationActions) {
+                                                        session.decontaminationActions.push(`${result.lifter_name}: Deleted empty duplicate profile Lifter ${result.lifter_id}`);
+                                                    }
                                                 }
                                             }
                                         }
@@ -345,6 +378,9 @@ class WsoBackfillEngine {
                             const targetLifterId = tier1Result.lifterId;
                             if (this.config.dryRun) {
                                 this.logger.info(`  [DRY RUN] Would reassign result ${result.result_id} from Lifter ${result.lifter_id} to globally matched Lifter #${targetLifterId} (internal_id: ${newInternalId}) and update metadata: ${Object.keys(metadataUpdate).join(', ') || 'none'}`);
+                                if (session.decontaminationActions) {
+                                    session.decontaminationActions.push(`[DRY RUN] ${result.lifter_name} (Meet ${result.meet_id}): Would reassign result ${result.result_id} (Lifter ${result.lifter_id} -> Matched Lifter ${targetLifterId})`);
+                                }
                                 if (memNum) {
                                     this.logger.info(`  [DRY RUN] Would save Membership Number ${memNum} for Lifter #${targetLifterId}`);
                                 }
@@ -373,6 +409,10 @@ class WsoBackfillEngine {
                                     this.logger.error(`  ❌ Failed to reassign/enrich result ${result.result_id} to Lifter #${targetLifterId}: ${resUpdErr.message}`);
                                 } else {
                                     this.logger.info(`  ✅ Reassigned result ${result.result_id} from Lifter ${result.lifter_id} -> Lifter #${targetLifterId} and applied metadata (${Object.keys(metadataUpdate).join(', ') || 'none'})`);
+                                    session.reassigned = (session.reassigned || 0) + 1;
+                                    if (session.decontaminationActions) {
+                                        session.decontaminationActions.push(`${result.lifter_name} (Meet ${result.meet_id}): Reassigned result ${result.result_id} (Lifter ${result.lifter_id} -> Matched Lifter ${targetLifterId})`);
+                                    }
                                     if (result.lifter_id && result.lifter_id !== targetLifterId) {
                                         const { count } = await this.supabase
                                             .from('usaw_meet_results')
@@ -387,6 +427,10 @@ class WsoBackfillEngine {
                                                 this.logger.error(`  ❌ Failed to delete orphaned lifter ${result.lifter_id}: ${delErr.message}`);
                                             } else {
                                                 this.logger.info(`  🗑️ Deleted orphaned duplicate profile Lifter #${result.lifter_id}`);
+                                                session.profilesDeleted = (session.profilesDeleted || 0) + 1;
+                                                if (session.decontaminationActions) {
+                                                    session.decontaminationActions.push(`${result.lifter_name}: Deleted empty duplicate profile Lifter ${result.lifter_id}`);
+                                                }
                                             }
                                         }
                                     }
