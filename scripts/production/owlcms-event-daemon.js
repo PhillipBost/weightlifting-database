@@ -99,10 +99,12 @@ async function drainAthleteShardQueue() {
 
                     try {
                         const result = await generateAthlete(params, client);
-                        if (result && result.success) {
+                        if (result && result.deleted) {
+                            console.log(`[DAEMON] 🗑️ Removed ${result.shards_deleted || 0} stale shard(s) for deleted ${federation.toUpperCase()} ID: ${entity_id}`);
+                        } else if (result && result.success) {
                             console.log(`[DAEMON] Successfully updated static shard for ${federation.toUpperCase()} ID: ${entity_id}`);
                         } else {
-                            console.warn(`[DAEMON] Static shard build returned failure for ${federation.toUpperCase()} ID ${entity_id}: ${result?.error || 'Unknown error'}`);
+                            console.warn(`[DAEMON] Static shard build returned failure for ${federation.toUpperCase()} ID ${entity_id}: ${result?.error || result?.message || 'Unknown error'}`);
                         }
                     } catch (compileErr) {
                         console.error(`[DAEMON] Exception compiling shard for ${federation.toUpperCase()} ID ${entity_id}:`, compileErr.message);

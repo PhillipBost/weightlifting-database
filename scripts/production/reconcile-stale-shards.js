@@ -13,9 +13,10 @@
  *   --dry-run              Report stale/missing shards without modifying DB queue or files
  *   --compile              Compile shards directly in-process instead of enqueuing to PostgreSQL
  *   --deep                 Decompress gzip shards and verify exact meet result counts vs DB
+ *   --prune-orphans        Scan disk shards against live DB IDs and unlink orphaned .json.gz files
  *   --federation=<fed>     Filter by federation: 'usaw', 'iwf', 'owlcms', or 'all' (default: all)
  *   --athlete-id=<id>      Target a specific single athlete ID or membership number
- *   --limit=<number>       Maximum number of stale athletes to process per federation
+ *   --limit=<number>       Maximum number of stale athletes (or orphans) to process per federation/dir
  *   --batch-size=<number>  Query chunk size (default: 1000)
  *   --output-dir=<path>    Custom static shard root directory (default: process.env.OUTPUT_DIR || /var/www/athlete-data)
  */
@@ -33,6 +34,7 @@ const isDryRun = args.includes('--dry-run');
 const isCompile = args.includes('--compile');
 const isDeep = args.includes('--deep');
 const isForce = args.includes('--force');
+const isPruneOrphans = args.includes('--prune-orphans');
 
 function getArgValue(prefix) {
     const matched = args.find(a => a.startsWith(prefix));
@@ -400,18 +402,145 @@ async function reconcileOwlcms(client, summary) {
 }
 
 /**
+ * Disk -> DB orphan sweep: unlink .json.gz shards whose entity ID no longer exists in PostgreSQL.
+ */
+async function pruneOrphanShards(client) {
+    const targets = [];
+    if (targetFederation === 'all' || targetFederation === 'usaw') {
+        targets.push({
+            dirName: 'internal',
+            query: 'SELECT lifter_id::text AS id FROM public.usaw_lifters WHERE lifter_id IS NOT NULL'
+        });
+        targets.push({
+            dirName: 'usaw',
+            query: 'SELECT membership_number::text AS id FROM public.usaw_lifters WHERE membership_number IS NOT NULL'
+        });
+    }
+    if (targetFederation === 'all' || targetFederation === 'iwf') {
+        targets.push({
+            dirName: 'iwf',
+            query: 'SELECT iwf_lifter_id::text AS id FROM public.iwf_lifters WHERE iwf_lifter_id IS NOT NULL'
+        });
+    }
+    if (targetFederation === 'all' || targetFederation === 'owlcms') {
+        targets.push({
+            dirName: 'owlcms',
+            query: 'SELECT lifter_id::text AS id FROM public.owlcms_lifters WHERE lifter_id IS NOT NULL'
+        });
+    }
+
+    let totalScanned = 0;
+    let totalOrphans = 0;
+    let totalDeleted = 0;
+    let totalErrors = 0;
+
+    for (const target of targets) {
+        const rootPath = path.join(outputDir, target.dirName);
+        if (!fs.existsSync(rootPath)) {
+            console.log(`\n⏭️  Skipping ${target.dirName}/ (directory not found at ${rootPath})`);
+            continue;
+        }
+
+        console.log(`\n🔍 Auditing ${target.dirName}/ against live PostgreSQL identifiers...`);
+        const { rows } = await client.query(target.query);
+        const liveIds = new Set(rows.map(r => String(r.id).trim()).filter(Boolean));
+
+        if (liveIds.size === 0) {
+            console.warn(`⚠️  Refusing to prune ${target.dirName}/: live database query returned 0 rows (safety abort).`);
+            continue;
+        }
+
+        let dirScanned = 0;
+        let dirOrphans = 0;
+        let dirDeleted = 0;
+        let dirErrors = 0;
+        const sampleOrphans = [];
+
+        const shardDirs = fs.readdirSync(rootPath, { withFileTypes: true })
+            .filter(d => d.isDirectory())
+            .map(d => d.name)
+            .sort();
+
+        for (const shardDir of shardDirs) {
+            if (dirOrphans >= maxLimit) break;
+            const shardPath = path.join(rootPath, shardDir);
+            const files = fs.readdirSync(shardPath);
+
+            for (const fileName of files) {
+                if (!fileName.endsWith('.json.gz')) continue;
+                dirScanned++;
+                totalScanned++;
+
+                const id = fileName.slice(0, -'.json.gz'.length);
+                if (!liveIds.has(id)) {
+                    dirOrphans++;
+                    totalOrphans++;
+                    const fullPath = path.join(shardPath, fileName);
+                    if (sampleOrphans.length < 15) sampleOrphans.push(fullPath);
+
+                    if (!isDryRun) {
+                        try {
+                            fs.unlinkSync(fullPath);
+                            dirDeleted++;
+                            totalDeleted++;
+                        } catch (unlinkErr) {
+                            dirErrors++;
+                            totalErrors++;
+                            console.error(`   ❌ Failed to unlink ${fullPath}: ${unlinkErr.message}`);
+                        }
+                    }
+
+                    if (dirOrphans >= maxLimit) break;
+                }
+            }
+        }
+
+        console.log(`   Live DB IDs:       ${liveIds.size}`);
+        console.log(`   Disk Files:        ${dirScanned}`);
+        console.log(`   Orphans Found:     ${dirOrphans}`);
+        if (!isDryRun) {
+            console.log(`   Orphans Deleted:   ${dirDeleted}`);
+            if (dirErrors > 0) console.log(`   Delete Errors:     ${dirErrors}`);
+        }
+        if (sampleOrphans.length > 0) {
+            console.log(`   Sample ${isDryRun ? '(would delete)' : '(deleted)'}:`);
+            for (const p of sampleOrphans) {
+                console.log(`     - ${p}`);
+            }
+            if (dirOrphans > sampleOrphans.length) {
+                console.log(`     ... and ${dirOrphans - sampleOrphans.length} more`);
+            }
+        }
+    }
+
+    console.log('\n================================================================');
+    console.log('🏁 ORPHAN PRUNE SUMMARY');
+    console.log(`   Disk Files Scanned: ${totalScanned}`);
+    console.log(`   Orphans Found:      ${totalOrphans}`);
+    if (!isDryRun) {
+        console.log(`   Orphans Deleted:    ${totalDeleted}`);
+        if (totalErrors > 0) console.log(`   Delete Errors:      ${totalErrors}`);
+    } else {
+        console.log('   Mode:               DRY RUN (no files deleted)');
+    }
+    console.log('================================================================\n');
+}
+
+/**
  * Main Runner
  */
 async function main() {
     console.log('================================================================');
     console.log('🎯 ATHLETE STATIC SHARD RECONCILER');
     console.log(`   Output Directory:   ${outputDir}`);
-    console.log(`   Mode:               ${isDryRun ? 'DRY-RUN (Scan Only)' : (isCompile ? 'DIRECT COMPILE' : 'ENQUEUE TO OUTBOX')}`);
-    console.log(`   Force Mode:         ${isForce ? 'YES (Compile/enqueue even if fresh)' : 'NO'}`);
-    console.log(`   Deep Verification:  ${isDeep ? 'YES (Gzip results parsed)' : 'NO (Timestamp and existence only)'}`);
+    console.log(`   Mode:               ${isPruneOrphans ? (isDryRun ? 'PRUNE ORPHANS (DRY-RUN)' : 'PRUNE ORPHANS (DELETE)') : (isDryRun ? 'DRY-RUN (Scan Only)' : (isCompile ? 'DIRECT COMPILE' : 'ENQUEUE TO OUTBOX'))}`);
+    if (!isPruneOrphans) {
+        console.log(`   Force Mode:         ${isForce ? 'YES (Compile/enqueue even if fresh)' : 'NO'}`);
+        console.log(`   Deep Verification:  ${isDeep ? 'YES (Gzip results parsed)' : 'NO (Timestamp and existence only)'}`);
+    }
     console.log(`   Federation Filter:  ${targetFederation.toUpperCase()}`);
     if (targetAthleteId) console.log(`   Target Athlete ID:  ${targetAthleteId}`);
-    if (limitArg) console.log(`   Limit Per Fed:      ${maxLimit}`);
+    if (limitArg) console.log(`   Limit Per Fed/Dir:  ${maxLimit}`);
     console.log('================================================================');
 
     const hasDiskAccess = fs.existsSync(outputDir);
@@ -433,6 +562,10 @@ async function main() {
     };
 
     try {
+        if (isPruneOrphans) {
+            await pruneOrphanShards(client);
+            return;
+        }
         if (targetFederation === 'all' || targetFederation === 'usaw') {
             await reconcileUsaw(client, summary);
         }
