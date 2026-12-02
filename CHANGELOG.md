@@ -4,8 +4,9 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Fixed] - 2026-12-01 (Eastern Standard Time)
 
-- **Membership Number Collision Decontamination, `--membership-duplicates` Activation, & Database-Term Logging in Weightlifting State Organization (WSO) Backfill (`scripts/unified-scraper/lib/engines/wso-backfill-engine.js`)**:
+- **Membership Number Collision Decontamination, Post-Clearance Recovery, `--membership-duplicates` Activation, & Database-Term Logging in Weightlifting State Organization (WSO) Backfill (`scripts/unified-scraper/lib/engines/wso-backfill-engine.js`)**:
   - Added `clearCollidingMembershipNumber()` so whenever Tier 2 or Tier 1.5 verifies and persists a `membership_number` onto a `usaw_lifters` row, any other `usaw_lifters` row holding the same `membership_number` with a different (or `NULL`) `internal_id` has its stale `membership_number` cleared to `NULL` (with full `--dry-run` preview support), preventing colliding `/usaw/{shard}/{membership_number}.json.gz` shard overwrites.
+  - Added `recoverMembershipForClearedLifters()` and `recoverMembershipForClearedLifter()` to automatically scan remaining `usaw_meet_results` rows (positive totals first, `date DESC`) one by one for any `usaw_lifters` row whose colliding `membership_number` was cleared, verifying against `Sport80 member/{internal_id}` when present and stopping immediately once a replacement `membership_number` is recovered and persisted.
   - Updated `queryIncompleteResults()` so `--membership-duplicates` activates the colliding-membership query path directly without requiring `--force` and bypasses the unresolved skip list.
   - Standardized all decontamination and mutation console logs to use explicit PostgreSQL table and column names (`usaw_lifters.lifter_id`, `usaw_meet_results.result_id`, `internal_id`, `membership_number`, `meet_id`) in place of ambiguous `"Lifter"` labels.
 
