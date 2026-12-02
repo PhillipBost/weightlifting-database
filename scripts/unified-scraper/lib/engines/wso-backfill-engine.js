@@ -1185,8 +1185,11 @@ class WsoBackfillEngine {
                 category,
                 title,
                 status: 'PENDING',
+                primary_entity_type: 'usaw_lifters',
                 primary_entity_id: dup.lifter_id,
+                candidate_entity_type: 'usaw_lifters',
                 candidate_entity_id: canonical.lifter_id,
+                confidence_score: memConflicts ? 80 : 95,
                 evidence
             })
             .select('id')
