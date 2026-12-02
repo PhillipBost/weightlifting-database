@@ -1767,8 +1767,9 @@ async function runBase64UrlLookupProtocol(lifterName, potentialLifterIds, target
 
         // BATCH ENRICHMENT - Update all matching athletes in the database
         // Pass lifterName as targetLifterName to scope forceUpdate; defer target lifter
-        // membership_number writes when multiple homonym candidates exist.
-        await batchEnrichAthletes(scrapedAthletes, startDate, endDate, ageCategory, weightClass, forceUpdate, lifterName, dryRun, potentialLifterIds.length > 1);
+        // membership_number writes when multiple homonym candidates exist or when caller
+        // opted into returnUnmatchedScraped (so Tier 1.5 verifies internal_id first).
+        await batchEnrichAthletes(scrapedAthletes, startDate, endDate, ageCategory, weightClass, forceUpdate, lifterName, dryRun, potentialLifterIds.length > 1 || returnUnmatchedScraped);
 
         // VERIFICATION - Check if target lifter was found
         let targetAthlete = null;
@@ -1818,31 +1819,10 @@ async function runBase64UrlLookupProtocol(lifterName, potentialLifterIds, target
                         targetAthlete.internalId = extractedData.internalId;
                         console.log(`    ✅ Tier 1.5: Extracted internal_id ${extractedData.internalId}`);
 
-                        // Handle Membership Number if found
+                        // Handle Membership Number if found (persisted below after internal_id verification)
                         if (extractedData.membershipNumber) {
                             targetAthlete.membershipNumber = extractedData.membershipNumber;
                             console.log(`    ✅ Tier 1.5: Extracted membership_number ${extractedData.membershipNumber}`);
-
-                            // Immediate update to database if we have potential lifter ID(s)
-                            if (potentialLifterIds.length > 0) {
-                                const lifterId = potentialLifterIds[0]; // Naively assuming first if multiple, but logic below disambiguates
-                                // Note: The main logic below handles disambiguation and updates. 
-                                // We just need to make sure 'membershipNumber' is passed along or updated.
-
-                                // Let's do a safe update here if we have a single candidate
-                                if (potentialLifterIds.length === 1) {
-                                    if (dryRun) {
-                                        console.log(`    [DRY RUN] Would save membership # ${extractedData.membershipNumber} for lifter ${lifterId}`);
-                                    } else {
-                                        try {
-                                            await supabase.from('usaw_lifters')
-                                                .update({ membership_number: extractedData.membershipNumber })
-                                                .eq('lifter_id', lifterId);
-                                            console.log(`    💾 Saved: Updated membership # for lifter ${lifterId}`);
-                                        } catch (e) { console.log('    ⚠️ Save Failed (Membership):', e.message); }
-                                    }
-                                }
-                            }
                         }
 
                     } else {
@@ -1855,22 +1835,65 @@ async function runBase64UrlLookupProtocol(lifterName, potentialLifterIds, target
 
             // Try to disambiguate using internal_id if we have it
             if (potentialLifterIds.length === 1) {
-                // Single candidate - return it
+                const candidateLifterId = potentialLifterIds[0];
 
-                // NEW: Ensure internal_id is linked to the lifter (Fix for Regression)
+                // Guard against overwriting an existing usaw_lifters.internal_id with a different homonym's internal_id
+                let existingInternalId = null;
                 if (targetAthlete.internalId) {
-                    if (dryRun) {
-                        console.log(`    [DRY RUN] Would link internal_id ${targetAthlete.internalId} to lifter ${potentialLifterIds[0]}`);
-                    } else {
-                        try {
-                            await supabase
-                                .from('usaw_lifters')
-                                .update({ internal_id: targetAthlete.internalId })
-                                .eq('lifter_id', potentialLifterIds[0]);
+                    const { data: existingRow, error: existingErr } = await supabase
+                        .from('usaw_lifters')
+                        .select('lifter_id, internal_id')
+                        .eq('lifter_id', candidateLifterId)
+                        .maybeSingle();
 
-                            console.log(`    🔗 Linked internal_id ${targetAthlete.internalId} to lifter ${potentialLifterIds[0]}`);
-                        } catch (e) {
-                            console.log('    ⚠️ Failed to link internal_id:', e.message);
+                    if (!existingErr && existingRow && existingRow.internal_id !== null && existingRow.internal_id !== undefined) {
+                        existingInternalId = existingRow.internal_id;
+                        if (String(existingInternalId) !== String(targetAthlete.internalId)) {
+                            console.log(`    ⚠️ Homonym mismatch on usaw_lifters.lifter_id=${candidateLifterId}: existing internal_id=${existingInternalId} !== scraped internal_id=${targetAthlete.internalId} (skipping overwrite)`);
+                            if (returnUnmatchedScraped) {
+                                const { data: globalMatch, error: globalErr } = await supabase
+                                    .from('usaw_lifters')
+                                    .select('lifter_id, athlete_name, internal_id')
+                                    .eq('internal_id', targetAthlete.internalId)
+                                    .maybeSingle();
+
+                                if (!globalErr && globalMatch) {
+                                    console.log(`    🔗 Global internal_id match: internal_id=${targetAthlete.internalId} belongs to usaw_lifters.lifter_id=${globalMatch.lifter_id} ("${globalMatch.athlete_name}")`);
+                                    return {
+                                        lifterId: globalMatch.lifter_id,
+                                        scrapedData: targetAthlete,
+                                        isNewLifterCandidate: false,
+                                        resolvedGloballyByInternalId: true
+                                    };
+                                }
+
+                                console.log(`    🆕 Discovered new homonym candidate: "${lifterName}" with unlinked Sport80 internal_id=${targetAthlete.internalId}`);
+                                return {
+                                    lifterId: null,
+                                    scrapedData: targetAthlete,
+                                    isNewLifterCandidate: true,
+                                    resolvedGloballyByInternalId: false
+                                };
+                            }
+                            return null;
+                        }
+                    }
+
+                    // Link internal_id only if not already set on this usaw_lifters row
+                    if (!existingInternalId) {
+                        if (dryRun) {
+                            console.log(`    [DRY RUN] Would update usaw_lifters.lifter_id=${candidateLifterId}: internal_id=${targetAthlete.internalId}`);
+                        } else {
+                            try {
+                                await supabase
+                                    .from('usaw_lifters')
+                                    .update({ internal_id: targetAthlete.internalId })
+                                    .eq('lifter_id', candidateLifterId);
+
+                                console.log(`    🔗 Updated usaw_lifters.lifter_id=${candidateLifterId}: internal_id=${targetAthlete.internalId}`);
+                            } catch (e) {
+                                console.log('    ⚠️ Failed to link internal_id:', e.message);
+                            }
                         }
                     }
                 }
@@ -1886,16 +1909,16 @@ async function runBase64UrlLookupProtocol(lifterName, potentialLifterIds, target
 
                     if (Object.keys(updateData).length > 0) {
                         if (dryRun) {
-                            console.log(`      [DRY RUN] Would update metadata for ${lifterName} (ID: ${potentialLifterIds[0]}): ${Object.keys(updateData).join(', ')}`);
+                            console.log(`      [DRY RUN] Would update usaw_meet_results (meet_id=${targetMeetId}, lifter_id=${candidateLifterId}): columns=[${Object.keys(updateData).join(', ')}]`);
                         } else {
                             try {
                                 await supabase
                                     .from('usaw_meet_results')
                                     .update(updateData)
                                     .eq('meet_id', targetMeetId)
-                                    .eq('lifter_id', potentialLifterIds[0]);
+                                    .eq('lifter_id', candidateLifterId);
 
-                                console.log(`      ✅ Targeted Enrichment: Updated metadata for ${lifterName} (ID: ${potentialLifterIds[0]})`);
+                                console.log(`      ✅ Targeted Enrichment: Updated usaw_meet_results (meet_id=${targetMeetId}, lifter_id=${candidateLifterId})`);
                             } catch (err) {
                                 console.log(`      ⚠️ Targeted Enrichment Error: ${err.message}`);
                             }
@@ -1906,23 +1929,22 @@ async function runBase64UrlLookupProtocol(lifterName, potentialLifterIds, target
                 // TARGETED UPDATE (Lifter): Save Membership Number if found
                 if (targetAthlete.membershipNumber) {
                     if (dryRun) {
-                        console.log(`      [DRY RUN] Would save Membership Number ${targetAthlete.membershipNumber} for lifter ${potentialLifterIds[0]}`);
+                        console.log(`      [DRY RUN] Would update usaw_lifters.lifter_id=${candidateLifterId}: membership_number=${targetAthlete.membershipNumber}`);
                     } else {
                         try {
                             const { error: memError } = await supabase.from('usaw_lifters')
                                 .update({ membership_number: targetAthlete.membershipNumber })
-                                .eq('lifter_id', potentialLifterIds[0])
-                                .is('membership_number', null); // Only if currently null to avoid overwrite conflicts? actually users want this so maybe always?
+                                .eq('lifter_id', candidateLifterId);
 
                             if (!memError) {
-                                console.log(`      💾 Saved Membership Number ${targetAthlete.membershipNumber} for lifter ${potentialLifterIds[0]}`);
+                                console.log(`      💾 Updated usaw_lifters.lifter_id=${candidateLifterId}: membership_number=${targetAthlete.membershipNumber}`);
                             }
                         } catch (err) { console.log('      ⚠️ Save Failed (Membership):', err.message); }
                     }
                 }
 
                 return {
-                    lifterId: potentialLifterIds[0],
+                    lifterId: candidateLifterId,
                     scrapedData: targetAthlete
                 };
             }

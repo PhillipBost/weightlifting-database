@@ -59,10 +59,13 @@ class WsoBackfillEngine {
                         result.best_cj,
                         null, // browser (optional)
                         this.config.force, // forceUpdate
-                        this.config.dryRun // dryRun
+                        this.config.dryRun, // dryRun
+                        true // returnUnmatchedScraped: surface homonym mismatches instead of overwriting existing internal_id
                     );
 
-                    if (tier1Result) {
+                    if (tier1Result && (tier1Result.isNewLifterCandidate || tier1Result.resolvedGloballyByInternalId)) {
+                        success = await this.handleDiscoveredLifterFromTier1(result, tier1Result, session);
+                    } else if (tier1Result) {
                         success = true;
                         session.completed++;
                         this.logger.info(`✅ Tier 1 success for ${result.lifter_name}`);
@@ -291,189 +294,7 @@ class WsoBackfillEngine {
                     );
 
                     if (tier1Result && (tier1Result.isNewLifterCandidate || tier1Result.resolvedGloballyByInternalId)) {
-                        const scraped = tier1Result.scrapedData || {};
-                        const newInternalId = scraped.internalId;
-                        let memNum = scraped.membershipNumber || null;
-
-                        // If rankings row did not include membership_number, check the newly discovered member page once
-                        if (!memNum && newInternalId) {
-                            const memberVerification = await verifyLifterParticipationInMeet(
-                                newInternalId,
-                                result.meet_id,
-                                result.lifter_name,
-                                result.weight_class,
-                                result.total,
-                                result.best_snatch,
-                                result.best_cj
-                            );
-                            if (memberVerification?.metadata?.membershipNumber) {
-                                memNum = memberVerification.metadata.membershipNumber;
-                                this.logger.info(`  📝 Recovered Membership Number ${memNum} from Sport80 member/${newInternalId}`);
-                            }
-                        }
-
-                        const metadataUpdate = {};
-                        if (scraped.club) metadataUpdate.club_name = scraped.club;
-                        if (scraped.wso) metadataUpdate.wso = scraped.wso;
-                        if (scraped.gender) metadataUpdate.gender = scraped.gender;
-                        if (scraped.nationalRank) metadataUpdate.national_rank = parseInt(scraped.nationalRank, 10);
-                        if (scraped.competitionAge) metadataUpdate.competition_age = parseInt(scraped.competitionAge, 10);
-
-                        if (tier1Result.isNewLifterCandidate) {
-                            if (this.config.dryRun) {
-                                this.logger.info(`  [DRY RUN] Would insert usaw_lifters row for "${result.lifter_name}" (internal_id=${newInternalId}, membership_number=${memNum || 'null'})`);
-                                this.logger.info(`  [DRY RUN] Would update usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> <new lifter_id>, columns=[${Object.keys(metadataUpdate).join(', ') || 'none'}]`);
-                                if (session.decontaminationActions) {
-                                    session.decontaminationActions.push(`[DRY RUN] ${result.lifter_name} (meet_id=${result.meet_id}): Would insert usaw_lifters row (internal_id=${newInternalId}, membership_number=${memNum || 'null'}) and update usaw_meet_results.result_id=${result.result_id} from lifter_id=${result.lifter_id}`);
-                                }
-                                if (memNum) {
-                                    const clearedLifters = await this.clearCollidingMembershipNumber(null, newInternalId, memNum, session);
-                                    if (clearedLifters.length > 0) {
-                                        await this.recoverMembershipForClearedLifters(clearedLifters, session, new Set(), result.result_id);
-                                    }
-                                }
-                                success = true;
-                                session.completed++;
-                            } else {
-                                const { data: createdLifter, error: createErr } = await this.supabase
-                                    .from('usaw_lifters')
-                                    .insert({
-                                        athlete_name: result.lifter_name,
-                                        internal_id: newInternalId,
-                                        membership_number: memNum
-                                    })
-                                    .select('lifter_id')
-                                    .single();
-
-                                if (createErr || !createdLifter) {
-                                    this.logger.error(`  ❌ Failed to insert usaw_lifters row for "${result.lifter_name}" (internal_id=${newInternalId}): ${createErr?.message || 'unknown error'}`);
-                                } else {
-                                    this.logger.info(`  🆕 Created usaw_lifters.lifter_id=${createdLifter.lifter_id} for "${result.lifter_name}" (internal_id=${newInternalId}, membership_number=${memNum || 'null'})`);
-                                    let clearedLifters = [];
-                                    if (memNum) {
-                                        clearedLifters = await this.clearCollidingMembershipNumber(createdLifter.lifter_id, newInternalId, memNum, session);
-                                    }
-                                    const resultUpdate = { ...metadataUpdate, lifter_id: createdLifter.lifter_id };
-                                    const { error: resUpdErr } = await this.supabase
-                                        .from('usaw_meet_results')
-                                        .update(resultUpdate)
-                                        .eq('result_id', result.result_id);
-
-                                    if (resUpdErr) {
-                                        this.logger.error(`  ❌ Failed to update usaw_meet_results.result_id=${result.result_id} (lifter_id=${createdLifter.lifter_id}): ${resUpdErr.message}`);
-                                    } else {
-                                        this.logger.info(`  ✅ Updated usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> ${createdLifter.lifter_id}, columns=[${Object.keys(metadataUpdate).join(', ') || 'none'}]`);
-                                        session.reassigned = (session.reassigned || 0) + 1;
-                                        if (session.decontaminationActions) {
-                                            session.decontaminationActions.push(`${result.lifter_name} (meet_id=${result.meet_id}): Updated usaw_meet_results.result_id=${result.result_id} (lifter_id ${result.lifter_id} -> ${createdLifter.lifter_id}, internal_id=${newInternalId})`);
-                                        }
-                                        const deletedLifterIds = new Set();
-                                        if (result.lifter_id && result.lifter_id !== createdLifter.lifter_id) {
-                                            const { count } = await this.supabase
-                                                .from('usaw_meet_results')
-                                                .select('*', { count: 'exact', head: true })
-                                                .eq('lifter_id', result.lifter_id);
-                                            if (count === 0) {
-                                                const { error: delErr } = await this.supabase
-                                                    .from('usaw_lifters')
-                                                    .delete()
-                                                    .eq('lifter_id', result.lifter_id);
-                                                if (delErr) {
-                                                    this.logger.error(`  ❌ Failed to delete orphaned usaw_lifters.lifter_id=${result.lifter_id}: ${delErr.message}`);
-                                                } else {
-                                                    this.logger.info(`  🗑️ Deleted orphaned usaw_lifters.lifter_id=${result.lifter_id} (0 remaining rows in usaw_meet_results)`);
-                                                    deletedLifterIds.add(result.lifter_id);
-                                                    session.profilesDeleted = (session.profilesDeleted || 0) + 1;
-                                                    if (session.decontaminationActions) {
-                                                        session.decontaminationActions.push(`${result.lifter_name}: Deleted orphaned usaw_lifters.lifter_id=${result.lifter_id} (0 remaining rows in usaw_meet_results)`);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if (clearedLifters.length > 0) {
-                                            await this.recoverMembershipForClearedLifters(clearedLifters, session, deletedLifterIds, result.result_id);
-                                        }
-                                        success = true;
-                                        session.completed++;
-                                    }
-                                }
-                            }
-                        } else if (tier1Result.resolvedGloballyByInternalId) {
-                            const targetLifterId = tier1Result.lifterId;
-                            if (this.config.dryRun) {
-                                this.logger.info(`  [DRY RUN] Would update usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> ${targetLifterId} (internal_id=${newInternalId}), columns=[${Object.keys(metadataUpdate).join(', ') || 'none'}]`);
-                                if (session.decontaminationActions) {
-                                    session.decontaminationActions.push(`[DRY RUN] ${result.lifter_name} (meet_id=${result.meet_id}): Would update usaw_meet_results.result_id=${result.result_id} (lifter_id ${result.lifter_id} -> ${targetLifterId}, internal_id=${newInternalId})`);
-                                }
-                                if (memNum) {
-                                    this.logger.info(`  [DRY RUN] Would update usaw_lifters.lifter_id=${targetLifterId}: membership_number=${memNum}`);
-                                    const clearedLifters = await this.clearCollidingMembershipNumber(targetLifterId, newInternalId, memNum, session);
-                                    if (clearedLifters.length > 0) {
-                                        await this.recoverMembershipForClearedLifters(clearedLifters, session, new Set(), result.result_id);
-                                    }
-                                }
-                                success = true;
-                                session.completed++;
-                            } else {
-                                let clearedLifters = [];
-                                if (memNum) {
-                                    const { error: memErr } = await this.supabase
-                                        .from('usaw_lifters')
-                                        .update({ membership_number: memNum })
-                                        .eq('lifter_id', targetLifterId);
-                                    if (memErr) {
-                                        this.logger.warn(`  ⚠️ Failed to update usaw_lifters.lifter_id=${targetLifterId} membership_number=${memNum}: ${memErr.message}`);
-                                    } else {
-                                        this.logger.info(`  💾 Updated usaw_lifters.lifter_id=${targetLifterId}: membership_number=${memNum}`);
-                                        clearedLifters = await this.clearCollidingMembershipNumber(targetLifterId, newInternalId, memNum, session);
-                                    }
-                                }
-
-                                const resultUpdate = { ...metadataUpdate, lifter_id: targetLifterId };
-                                const { error: resUpdErr } = await this.supabase
-                                    .from('usaw_meet_results')
-                                    .update(resultUpdate)
-                                    .eq('result_id', result.result_id);
-
-                                if (resUpdErr) {
-                                    this.logger.error(`  ❌ Failed to update usaw_meet_results.result_id=${result.result_id} (lifter_id=${targetLifterId}): ${resUpdErr.message}`);
-                                } else {
-                                    this.logger.info(`  ✅ Updated usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> ${targetLifterId}, columns=[${Object.keys(metadataUpdate).join(', ') || 'none'}]`);
-                                    session.reassigned = (session.reassigned || 0) + 1;
-                                    if (session.decontaminationActions) {
-                                        session.decontaminationActions.push(`${result.lifter_name} (meet_id=${result.meet_id}): Updated usaw_meet_results.result_id=${result.result_id} (lifter_id ${result.lifter_id} -> ${targetLifterId}, internal_id=${newInternalId})`);
-                                    }
-                                    const deletedLifterIds = new Set();
-                                    if (result.lifter_id && result.lifter_id !== targetLifterId) {
-                                        const { count } = await this.supabase
-                                            .from('usaw_meet_results')
-                                            .select('*', { count: 'exact', head: true })
-                                            .eq('lifter_id', result.lifter_id);
-                                        if (count === 0) {
-                                            const { error: delErr } = await this.supabase
-                                                .from('usaw_lifters')
-                                                .delete()
-                                                .eq('lifter_id', result.lifter_id);
-                                            if (delErr) {
-                                                this.logger.error(`  ❌ Failed to delete orphaned usaw_lifters.lifter_id=${result.lifter_id}: ${delErr.message}`);
-                                            } else {
-                                                this.logger.info(`  🗑️ Deleted orphaned usaw_lifters.lifter_id=${result.lifter_id} (0 remaining rows in usaw_meet_results)`);
-                                                deletedLifterIds.add(result.lifter_id);
-                                                session.profilesDeleted = (session.profilesDeleted || 0) + 1;
-                                                if (session.decontaminationActions) {
-                                                    session.decontaminationActions.push(`${result.lifter_name}: Deleted orphaned usaw_lifters.lifter_id=${result.lifter_id} (0 remaining rows in usaw_meet_results)`);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if (clearedLifters.length > 0) {
-                                        await this.recoverMembershipForClearedLifters(clearedLifters, session, deletedLifterIds, result.result_id);
-                                    }
-                                    success = true;
-                                    session.completed++;
-                                }
-                            }
-                        }
+                        success = await this.handleDiscoveredLifterFromTier1(result, tier1Result, session);
                     } else if (tier1Result) {
                         success = true;
                         session.completed++;
@@ -718,6 +539,199 @@ class WsoBackfillEngine {
 
         this.logger.info(`✅ Found ${finalData.length} unique results needing processing.`);
         return finalData;
+    }
+
+    async handleDiscoveredLifterFromTier1(result, tier1Result, session) {
+        const scraped = tier1Result.scrapedData || {};
+        const newInternalId = scraped.internalId;
+        let memNum = scraped.membershipNumber || null;
+
+        // If rankings row did not include membership_number, check the newly discovered member page once
+        if (!memNum && newInternalId) {
+            const memberVerification = await verifyLifterParticipationInMeet(
+                newInternalId,
+                result.meet_id,
+                result.lifter_name,
+                result.weight_class,
+                result.total,
+                result.best_snatch,
+                result.best_cj
+            );
+            if (memberVerification?.metadata?.membershipNumber) {
+                memNum = memberVerification.metadata.membershipNumber;
+                this.logger.info(`  📝 Recovered membership_number=${memNum} from Sport80 member/${newInternalId}`);
+            }
+        }
+
+        const metadataUpdate = {};
+        if (scraped.club) metadataUpdate.club_name = scraped.club;
+        if (scraped.wso) metadataUpdate.wso = scraped.wso;
+        if (scraped.gender) metadataUpdate.gender = scraped.gender;
+        if (scraped.nationalRank) metadataUpdate.national_rank = parseInt(scraped.nationalRank, 10);
+        if (scraped.competitionAge) metadataUpdate.competition_age = parseInt(scraped.competitionAge, 10);
+
+        if (tier1Result.isNewLifterCandidate) {
+            if (this.config.dryRun) {
+                this.logger.info(`  [DRY RUN] Would insert usaw_lifters row for "${result.lifter_name}" (internal_id=${newInternalId}, membership_number=${memNum || 'null'})`);
+                this.logger.info(`  [DRY RUN] Would update usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> <new lifter_id>, columns=[${Object.keys(metadataUpdate).join(', ') || 'none'}]`);
+                if (session.decontaminationActions) {
+                    session.decontaminationActions.push(`[DRY RUN] ${result.lifter_name} (meet_id=${result.meet_id}): Would insert usaw_lifters row (internal_id=${newInternalId}, membership_number=${memNum || 'null'}) and update usaw_meet_results.result_id=${result.result_id} from lifter_id=${result.lifter_id}`);
+                }
+                if (memNum) {
+                    const clearedLifters = await this.clearCollidingMembershipNumber(null, newInternalId, memNum, session);
+                    if (clearedLifters.length > 0) {
+                        await this.recoverMembershipForClearedLifters(clearedLifters, session, new Set(), result.result_id);
+                    }
+                }
+                session.completed++;
+                return true;
+            }
+
+            const { data: createdLifter, error: createErr } = await this.supabase
+                .from('usaw_lifters')
+                .insert({
+                    athlete_name: result.lifter_name,
+                    internal_id: newInternalId,
+                    membership_number: memNum
+                })
+                .select('lifter_id')
+                .single();
+
+            if (createErr || !createdLifter) {
+                this.logger.error(`  ❌ Failed to insert usaw_lifters row for "${result.lifter_name}" (internal_id=${newInternalId}): ${createErr?.message || 'unknown error'}`);
+                return false;
+            }
+
+            this.logger.info(`  🆕 Created usaw_lifters.lifter_id=${createdLifter.lifter_id} for "${result.lifter_name}" (internal_id=${newInternalId}, membership_number=${memNum || 'null'})`);
+            let clearedLifters = [];
+            if (memNum) {
+                clearedLifters = await this.clearCollidingMembershipNumber(createdLifter.lifter_id, newInternalId, memNum, session);
+            }
+            const resultUpdate = { ...metadataUpdate, lifter_id: createdLifter.lifter_id };
+            const { error: resUpdErr } = await this.supabase
+                .from('usaw_meet_results')
+                .update(resultUpdate)
+                .eq('result_id', result.result_id);
+
+            if (resUpdErr) {
+                this.logger.error(`  ❌ Failed to update usaw_meet_results.result_id=${result.result_id} (lifter_id=${createdLifter.lifter_id}): ${resUpdErr.message}`);
+                return false;
+            }
+
+            this.logger.info(`  ✅ Updated usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> ${createdLifter.lifter_id}, columns=[${Object.keys(metadataUpdate).join(', ') || 'none'}]`);
+            session.reassigned = (session.reassigned || 0) + 1;
+            if (session.decontaminationActions) {
+                session.decontaminationActions.push(`${result.lifter_name} (meet_id=${result.meet_id}): Updated usaw_meet_results.result_id=${result.result_id} (lifter_id ${result.lifter_id} -> ${createdLifter.lifter_id}, internal_id=${newInternalId})`);
+            }
+            const deletedLifterIds = new Set();
+            if (result.lifter_id && result.lifter_id !== createdLifter.lifter_id) {
+                const { count } = await this.supabase
+                    .from('usaw_meet_results')
+                    .select('*', { count: 'exact', head: true })
+                    .eq('lifter_id', result.lifter_id);
+                if (count === 0) {
+                    const { error: delErr } = await this.supabase
+                        .from('usaw_lifters')
+                        .delete()
+                        .eq('lifter_id', result.lifter_id);
+                    if (delErr) {
+                        this.logger.error(`  ❌ Failed to delete orphaned usaw_lifters.lifter_id=${result.lifter_id}: ${delErr.message}`);
+                    } else {
+                        this.logger.info(`  🗑️ Deleted orphaned usaw_lifters.lifter_id=${result.lifter_id} (0 remaining rows in usaw_meet_results)`);
+                        deletedLifterIds.add(result.lifter_id);
+                        session.profilesDeleted = (session.profilesDeleted || 0) + 1;
+                        if (session.decontaminationActions) {
+                            session.decontaminationActions.push(`${result.lifter_name}: Deleted orphaned usaw_lifters.lifter_id=${result.lifter_id} (0 remaining rows in usaw_meet_results)`);
+                        }
+                    }
+                }
+            }
+            if (clearedLifters.length > 0) {
+                await this.recoverMembershipForClearedLifters(clearedLifters, session, deletedLifterIds, result.result_id);
+            }
+            session.completed++;
+            return true;
+        }
+
+        if (tier1Result.resolvedGloballyByInternalId) {
+            const targetLifterId = tier1Result.lifterId;
+            if (this.config.dryRun) {
+                this.logger.info(`  [DRY RUN] Would update usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> ${targetLifterId} (internal_id=${newInternalId}), columns=[${Object.keys(metadataUpdate).join(', ') || 'none'}]`);
+                if (session.decontaminationActions) {
+                    session.decontaminationActions.push(`[DRY RUN] ${result.lifter_name} (meet_id=${result.meet_id}): Would update usaw_meet_results.result_id=${result.result_id} (lifter_id ${result.lifter_id} -> ${targetLifterId}, internal_id=${newInternalId})`);
+                }
+                if (memNum) {
+                    this.logger.info(`  [DRY RUN] Would update usaw_lifters.lifter_id=${targetLifterId}: membership_number=${memNum}`);
+                    const clearedLifters = await this.clearCollidingMembershipNumber(targetLifterId, newInternalId, memNum, session);
+                    if (clearedLifters.length > 0) {
+                        await this.recoverMembershipForClearedLifters(clearedLifters, session, new Set(), result.result_id);
+                    }
+                }
+                session.completed++;
+                return true;
+            }
+
+            let clearedLifters = [];
+            if (memNum) {
+                const { error: memErr } = await this.supabase
+                    .from('usaw_lifters')
+                    .update({ membership_number: memNum })
+                    .eq('lifter_id', targetLifterId);
+                if (memErr) {
+                    this.logger.warn(`  ⚠️ Failed to update usaw_lifters.lifter_id=${targetLifterId} membership_number=${memNum}: ${memErr.message}`);
+                } else {
+                    this.logger.info(`  💾 Updated usaw_lifters.lifter_id=${targetLifterId}: membership_number=${memNum}`);
+                    clearedLifters = await this.clearCollidingMembershipNumber(targetLifterId, newInternalId, memNum, session);
+                }
+            }
+
+            const resultUpdate = { ...metadataUpdate, lifter_id: targetLifterId };
+            const { error: resUpdErr } = await this.supabase
+                .from('usaw_meet_results')
+                .update(resultUpdate)
+                .eq('result_id', result.result_id);
+
+            if (resUpdErr) {
+                this.logger.error(`  ❌ Failed to update usaw_meet_results.result_id=${result.result_id} (lifter_id=${targetLifterId}): ${resUpdErr.message}`);
+                return false;
+            }
+
+            this.logger.info(`  ✅ Updated usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> ${targetLifterId}, columns=[${Object.keys(metadataUpdate).join(', ') || 'none'}]`);
+            session.reassigned = (session.reassigned || 0) + 1;
+            if (session.decontaminationActions) {
+                session.decontaminationActions.push(`${result.lifter_name} (meet_id=${result.meet_id}): Updated usaw_meet_results.result_id=${result.result_id} (lifter_id ${result.lifter_id} -> ${targetLifterId}, internal_id=${newInternalId})`);
+            }
+            const deletedLifterIds = new Set();
+            if (result.lifter_id && result.lifter_id !== targetLifterId) {
+                const { count } = await this.supabase
+                    .from('usaw_meet_results')
+                    .select('*', { count: 'exact', head: true })
+                    .eq('lifter_id', result.lifter_id);
+                if (count === 0) {
+                    const { error: delErr } = await this.supabase
+                        .from('usaw_lifters')
+                        .delete()
+                        .eq('lifter_id', result.lifter_id);
+                    if (delErr) {
+                        this.logger.error(`  ❌ Failed to delete orphaned usaw_lifters.lifter_id=${result.lifter_id}: ${delErr.message}`);
+                    } else {
+                        this.logger.info(`  🗑️ Deleted orphaned usaw_lifters.lifter_id=${result.lifter_id} (0 remaining rows in usaw_meet_results)`);
+                        deletedLifterIds.add(result.lifter_id);
+                        session.profilesDeleted = (session.profilesDeleted || 0) + 1;
+                        if (session.decontaminationActions) {
+                            session.decontaminationActions.push(`${result.lifter_name}: Deleted orphaned usaw_lifters.lifter_id=${result.lifter_id} (0 remaining rows in usaw_meet_results)`);
+                        }
+                    }
+                }
+            }
+            if (clearedLifters.length > 0) {
+                await this.recoverMembershipForClearedLifters(clearedLifters, session, deletedLifterIds, result.result_id);
+            }
+            session.completed++;
+            return true;
+        }
+
+        return false;
     }
 
     async clearCollidingMembershipNumber(verifiedLifterId, verifiedInternalId, membershipNumber, session) {
