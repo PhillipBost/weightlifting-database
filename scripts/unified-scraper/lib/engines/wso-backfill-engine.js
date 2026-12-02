@@ -95,15 +95,16 @@ class WsoBackfillEngine {
 
                         if (resultVerification.verified) {
                             // Identity Verified via Tier 2
-                            this.logger.info(`✅ Tier 2 verified participation for ${result.lifter_name} (Internal ID: ${lifter.internal_id})`);
+                            this.logger.info(`✅ Tier 2 verified participation for "${result.lifter_name}" (usaw_lifters.lifter_id=${lifter.lifter_id}, internal_id=${lifter.internal_id})`);
 
                             // METADATA UPDATE: Membership Number
                             if (resultVerification.metadata && resultVerification.metadata.membershipNumber) {
                                 const memNum = resultVerification.metadata.membershipNumber;
-                                this.logger.info(`  📝 Found Membership Number: ${memNum}`);
+                                this.logger.info(`  📝 Found membership_number=${memNum}`);
 
                                 if (this.config.dryRun) {
-                                    this.logger.info(`  [DRY RUN] Would save Membership Number ${memNum} for lifter ${lifter.lifter_id}`);
+                                    this.logger.info(`  [DRY RUN] Would update usaw_lifters.lifter_id=${lifter.lifter_id}: membership_number=${memNum}`);
+                                    await this.clearCollidingMembershipNumber(lifter.lifter_id, lifter.internal_id, memNum, session);
                                 } else {
                                     const { error: memError } = await this.supabase
                                         .from('usaw_lifters')
@@ -111,9 +112,10 @@ class WsoBackfillEngine {
                                         .eq('lifter_id', lifter.lifter_id);
 
                                     if (memError) {
-                                        this.logger.warn(`  ⚠️ Failed to save membership number: ${memError.message}`);
+                                        this.logger.warn(`  ⚠️ Failed to update usaw_lifters.lifter_id=${lifter.lifter_id} membership_number=${memNum}: ${memError.message}`);
                                     } else {
-                                        this.logger.info(`  💾 Saved membership number ${memNum}`);
+                                        this.logger.info(`  💾 Updated usaw_lifters.lifter_id=${lifter.lifter_id}: membership_number=${memNum}`);
+                                        await this.clearCollidingMembershipNumber(lifter.lifter_id, lifter.internal_id, memNum, session);
                                     }
                                 }
                             }
@@ -122,12 +124,12 @@ class WsoBackfillEngine {
                             let resultDeleted = false;
                             if (result.lifter_id && lifter.lifter_id && result.lifter_id !== lifter.lifter_id) {
                                 if (this.config.dryRun) {
-                                    this.logger.info(`  [DRY RUN] Would reassign result ${result.result_id} from Lifter ${result.lifter_id} to Verified Lifter ${lifter.lifter_id} (and clean up conflicts/phantom lifter if empty)`);
+                                    this.logger.info(`  [DRY RUN] Would update usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> ${lifter.lifter_id} (internal_id=${lifter.internal_id}) and clean up conflicts/orphaned usaw_lifters row if 0 results remain`);
                                     if (session.decontaminationActions) {
-                                        session.decontaminationActions.push(`[DRY RUN] ${result.lifter_name} (Meet ${result.meet_id}): Would reassign result ${result.result_id} (Lifter ${result.lifter_id} -> Verified Lifter ${lifter.lifter_id}) and clean up conflicts/empty profile`);
+                                        session.decontaminationActions.push(`[DRY RUN] ${result.lifter_name} (meet_id=${result.meet_id}): Would update usaw_meet_results.result_id=${result.result_id} (lifter_id ${result.lifter_id} -> ${lifter.lifter_id}, internal_id=${lifter.internal_id}) and clean up conflicts/empty usaw_lifters row`);
                                     }
                                 } else {
-                                    this.logger.info(`  ♻️ Decontamination: Reassigning result ${result.result_id} from Lifter ${result.lifter_id} to Verified Lifter ${lifter.lifter_id}`);
+                                    this.logger.info(`  ♻️ Decontamination: Updating usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> ${lifter.lifter_id} (internal_id=${lifter.internal_id})`);
 
                                     const { error: reassignmentError } = await this.supabase
                                         .from('usaw_meet_results')
@@ -138,8 +140,8 @@ class WsoBackfillEngine {
 
                                     if (reassignmentError) {
                                         if (reassignmentError.message && reassignmentError.message.includes('unique constraint')) {
-                                            this.logger.warn(`  ⚠️ Conflict detected: Verified Master ${lifter.lifter_id} already has a result for this meet/weight class.`);
-                                            this.logger.info(`  🗑️ Resolution: Deleting redundant result ${result.result_id} from Duplicate Entry ${result.lifter_id} to resolve conflict.`);
+                                            this.logger.warn(`  ⚠️ Unique constraint conflict: usaw_lifters.lifter_id=${lifter.lifter_id} already has a row in usaw_meet_results for meet_id=${result.meet_id}/weight_class=${result.weight_class}.`);
+                                            this.logger.info(`  🗑️ Resolution: Deleting conflicting usaw_meet_results.result_id=${result.result_id} (lifter_id=${result.lifter_id}).`);
 
                                             const { error: conflictDeleteError } = await this.supabase
                                                 .from('usaw_meet_results')
@@ -147,31 +149,31 @@ class WsoBackfillEngine {
                                                 .eq('result_id', result.result_id);
 
                                             if (conflictDeleteError) {
-                                                this.logger.error(`  ❌ Failed to delete conflicting result: ${conflictDeleteError.message}`);
+                                                this.logger.error(`  ❌ Failed to delete conflicting usaw_meet_results.result_id=${result.result_id}: ${conflictDeleteError.message}`);
                                             } else {
-                                                this.logger.info(`  ✅ Redundant result deleted.`);
+                                                this.logger.info(`  ✅ Deleted conflicting usaw_meet_results.result_id=${result.result_id}.`);
                                                 cleanupNeeded = true;
                                                 resultDeleted = true;
                                                 session.duplicatesDeleted = (session.duplicatesDeleted || 0) + 1;
                                                 if (session.decontaminationActions) {
-                                                    session.decontaminationActions.push(`${result.lifter_name} (Meet ${result.meet_id}): Deleted redundant result ${result.result_id} (Lifter ${result.lifter_id} -> Verified Lifter ${lifter.lifter_id})`);
+                                                    session.decontaminationActions.push(`${result.lifter_name} (meet_id=${result.meet_id}): Deleted conflicting usaw_meet_results.result_id=${result.result_id} (lifter_id=${result.lifter_id}; verified lifter_id=${lifter.lifter_id})`);
                                                 }
                                             }
                                         } else {
-                                            this.logger.error(`  ❌ Failed to reassign lifter: ${reassignmentError.message}`);
+                                            this.logger.error(`  ❌ Failed to update usaw_meet_results.result_id=${result.result_id} lifter_id: ${reassignmentError.message}`);
                                         }
                                     } else {
-                                        this.logger.info(`  ✅ Result reassigned successfully`);
+                                        this.logger.info(`  ✅ Updated usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> ${lifter.lifter_id}`);
                                         cleanupNeeded = true;
                                         session.reassigned = (session.reassigned || 0) + 1;
                                         if (session.decontaminationActions) {
-                                            session.decontaminationActions.push(`${result.lifter_name} (Meet ${result.meet_id}): Reassigned result ${result.result_id} (Lifter ${result.lifter_id} -> Verified Lifter ${lifter.lifter_id})`);
+                                            session.decontaminationActions.push(`${result.lifter_name} (meet_id=${result.meet_id}): Updated usaw_meet_results.result_id=${result.result_id} (lifter_id ${result.lifter_id} -> ${lifter.lifter_id})`);
                                         }
                                     }
 
                                     if (cleanupNeeded) {
                                         // PHANTOM CLEANUP: Check if old lifter has any remaining results
-                                        // If not, delete the phantom lifter to keep DB clean
+                                        // If not, delete the orphaned usaw_lifters row to keep DB clean
                                         const oldLifterId = result.lifter_id;
                                         const { count } = await this.supabase
                                             .from('usaw_meet_results')
@@ -179,23 +181,23 @@ class WsoBackfillEngine {
                                             .eq('lifter_id', oldLifterId);
 
                                         if (count === 0) {
-                                            this.logger.info(`  🗑️ Duplicate Profile Cleanup: Lifter ${oldLifterId} has 0 results remaining. Deleting...`);
+                                            this.logger.info(`  🗑️ Orphan Cleanup: usaw_lifters.lifter_id=${oldLifterId} has 0 remaining rows in usaw_meet_results. Deleting...`);
                                             const { error: deleteError } = await this.supabase
                                                 .from('usaw_lifters')
                                                 .delete()
                                                 .eq('lifter_id', oldLifterId);
 
                                             if (deleteError) {
-                                                this.logger.error(`  ❌ Failed to delete duplicate entry: ${deleteError.message}`);
+                                                this.logger.error(`  ❌ Failed to delete orphaned usaw_lifters.lifter_id=${oldLifterId}: ${deleteError.message}`);
                                             } else {
-                                                this.logger.info(`  ✅ Duplicate profile ${oldLifterId} erased successfully.`);
+                                                this.logger.info(`  ✅ Deleted orphaned usaw_lifters.lifter_id=${oldLifterId} (0 remaining rows in usaw_meet_results).`);
                                                 session.profilesDeleted = (session.profilesDeleted || 0) + 1;
                                                 if (session.decontaminationActions) {
-                                                    session.decontaminationActions.push(`${result.lifter_name}: Deleted empty duplicate profile Lifter ${oldLifterId}`);
+                                                    session.decontaminationActions.push(`${result.lifter_name}: Deleted orphaned usaw_lifters.lifter_id=${oldLifterId} (0 remaining rows in usaw_meet_results)`);
                                                 }
                                             }
                                         } else {
-                                            this.logger.info(`  ℹ️ Lifter ${oldLifterId} still has ${count} results. Keeping record.`);
+                                            this.logger.info(`  ℹ️ Retaining usaw_lifters.lifter_id=${oldLifterId} (${count} remaining row(s) in usaw_meet_results).`);
                                         }
                                     }
                                 }
@@ -218,8 +220,8 @@ class WsoBackfillEngine {
                                 this.logger.info(`  🔄 Inferred Age Category from Tier 2 metadata: ${lookupCategory}`);
                             }
 
-                            // NOW: Re-run Tier 1 (rankings) with the specific verified lifter ID to get metadata
-                            this.logger.info(`Running Tier 1 (Base64) with verified lifter ID ${lifter.lifter_id}${metaMsg}...`);
+                            // NOW: Re-run Tier 1 (rankings) with the specific verified lifter_id to get metadata
+                            this.logger.info(`Running Tier 1 (Base64) with verified usaw_lifters.lifter_id=${lifter.lifter_id}${metaMsg}...`);
 
                             const tier1Result = await runBase64UrlLookupProtocol(
                                 result.lifter_name,
@@ -312,10 +314,13 @@ class WsoBackfillEngine {
 
                         if (tier1Result.isNewLifterCandidate) {
                             if (this.config.dryRun) {
-                                this.logger.info(`  [DRY RUN] Would create new usaw_lifters record for "${result.lifter_name}" (internal_id: ${newInternalId}, membership_number: ${memNum || 'null'})`);
-                                this.logger.info(`  [DRY RUN] Would reassign result ${result.result_id} from Lifter ${result.lifter_id} to new lifter and update metadata: ${Object.keys(metadataUpdate).join(', ') || 'none'}`);
+                                this.logger.info(`  [DRY RUN] Would insert usaw_lifters row for "${result.lifter_name}" (internal_id=${newInternalId}, membership_number=${memNum || 'null'})`);
+                                this.logger.info(`  [DRY RUN] Would update usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> <new lifter_id>, columns=[${Object.keys(metadataUpdate).join(', ') || 'none'}]`);
                                 if (session.decontaminationActions) {
-                                    session.decontaminationActions.push(`[DRY RUN] ${result.lifter_name} (Meet ${result.meet_id}): Would create new lifter (internal_id ${newInternalId}) and reassign result ${result.result_id} from Lifter ${result.lifter_id}`);
+                                    session.decontaminationActions.push(`[DRY RUN] ${result.lifter_name} (meet_id=${result.meet_id}): Would insert usaw_lifters row (internal_id=${newInternalId}, membership_number=${memNum || 'null'}) and update usaw_meet_results.result_id=${result.result_id} from lifter_id=${result.lifter_id}`);
+                                }
+                                if (memNum) {
+                                    await this.clearCollidingMembershipNumber(null, newInternalId, memNum, session);
                                 }
                                 success = true;
                                 session.completed++;
@@ -331,9 +336,12 @@ class WsoBackfillEngine {
                                     .single();
 
                                 if (createErr || !createdLifter) {
-                                    this.logger.error(`  ❌ Failed to create new lifter for "${result.lifter_name}" (internal_id ${newInternalId}): ${createErr?.message || 'unknown error'}`);
+                                    this.logger.error(`  ❌ Failed to insert usaw_lifters row for "${result.lifter_name}" (internal_id=${newInternalId}): ${createErr?.message || 'unknown error'}`);
                                 } else {
-                                    this.logger.info(`  🆕 Created Lifter #${createdLifter.lifter_id} for "${result.lifter_name}" (internal_id: ${newInternalId}, membership_number: ${memNum || 'null'})`);
+                                    this.logger.info(`  🆕 Created usaw_lifters.lifter_id=${createdLifter.lifter_id} for "${result.lifter_name}" (internal_id=${newInternalId}, membership_number=${memNum || 'null'})`);
+                                    if (memNum) {
+                                        await this.clearCollidingMembershipNumber(createdLifter.lifter_id, newInternalId, memNum, session);
+                                    }
                                     const resultUpdate = { ...metadataUpdate, lifter_id: createdLifter.lifter_id };
                                     const { error: resUpdErr } = await this.supabase
                                         .from('usaw_meet_results')
@@ -341,12 +349,12 @@ class WsoBackfillEngine {
                                         .eq('result_id', result.result_id);
 
                                     if (resUpdErr) {
-                                        this.logger.error(`  ❌ Failed to reassign/enrich result ${result.result_id} to Lifter #${createdLifter.lifter_id}: ${resUpdErr.message}`);
+                                        this.logger.error(`  ❌ Failed to update usaw_meet_results.result_id=${result.result_id} (lifter_id=${createdLifter.lifter_id}): ${resUpdErr.message}`);
                                     } else {
-                                        this.logger.info(`  ✅ Reassigned result ${result.result_id} from Lifter ${result.lifter_id} -> Lifter #${createdLifter.lifter_id} and applied metadata (${Object.keys(metadataUpdate).join(', ') || 'none'})`);
+                                        this.logger.info(`  ✅ Updated usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> ${createdLifter.lifter_id}, columns=[${Object.keys(metadataUpdate).join(', ') || 'none'}]`);
                                         session.reassigned = (session.reassigned || 0) + 1;
                                         if (session.decontaminationActions) {
-                                            session.decontaminationActions.push(`${result.lifter_name} (Meet ${result.meet_id}): Reassigned result ${result.result_id} (Lifter ${result.lifter_id} -> New Lifter ${createdLifter.lifter_id})`);
+                                            session.decontaminationActions.push(`${result.lifter_name} (meet_id=${result.meet_id}): Updated usaw_meet_results.result_id=${result.result_id} (lifter_id ${result.lifter_id} -> ${createdLifter.lifter_id}, internal_id=${newInternalId})`);
                                         }
                                         if (result.lifter_id && result.lifter_id !== createdLifter.lifter_id) {
                                             const { count } = await this.supabase
@@ -359,12 +367,12 @@ class WsoBackfillEngine {
                                                     .delete()
                                                     .eq('lifter_id', result.lifter_id);
                                                 if (delErr) {
-                                                    this.logger.error(`  ❌ Failed to delete orphaned lifter ${result.lifter_id}: ${delErr.message}`);
+                                                    this.logger.error(`  ❌ Failed to delete orphaned usaw_lifters.lifter_id=${result.lifter_id}: ${delErr.message}`);
                                                 } else {
-                                                    this.logger.info(`  🗑️ Deleted orphaned duplicate profile Lifter #${result.lifter_id}`);
+                                                    this.logger.info(`  🗑️ Deleted orphaned usaw_lifters.lifter_id=${result.lifter_id} (0 remaining rows in usaw_meet_results)`);
                                                     session.profilesDeleted = (session.profilesDeleted || 0) + 1;
                                                     if (session.decontaminationActions) {
-                                                        session.decontaminationActions.push(`${result.lifter_name}: Deleted empty duplicate profile Lifter ${result.lifter_id}`);
+                                                        session.decontaminationActions.push(`${result.lifter_name}: Deleted orphaned usaw_lifters.lifter_id=${result.lifter_id} (0 remaining rows in usaw_meet_results)`);
                                                     }
                                                 }
                                             }
@@ -377,12 +385,13 @@ class WsoBackfillEngine {
                         } else if (tier1Result.resolvedGloballyByInternalId) {
                             const targetLifterId = tier1Result.lifterId;
                             if (this.config.dryRun) {
-                                this.logger.info(`  [DRY RUN] Would reassign result ${result.result_id} from Lifter ${result.lifter_id} to globally matched Lifter #${targetLifterId} (internal_id: ${newInternalId}) and update metadata: ${Object.keys(metadataUpdate).join(', ') || 'none'}`);
+                                this.logger.info(`  [DRY RUN] Would update usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> ${targetLifterId} (internal_id=${newInternalId}), columns=[${Object.keys(metadataUpdate).join(', ') || 'none'}]`);
                                 if (session.decontaminationActions) {
-                                    session.decontaminationActions.push(`[DRY RUN] ${result.lifter_name} (Meet ${result.meet_id}): Would reassign result ${result.result_id} (Lifter ${result.lifter_id} -> Matched Lifter ${targetLifterId})`);
+                                    session.decontaminationActions.push(`[DRY RUN] ${result.lifter_name} (meet_id=${result.meet_id}): Would update usaw_meet_results.result_id=${result.result_id} (lifter_id ${result.lifter_id} -> ${targetLifterId}, internal_id=${newInternalId})`);
                                 }
                                 if (memNum) {
-                                    this.logger.info(`  [DRY RUN] Would save Membership Number ${memNum} for Lifter #${targetLifterId}`);
+                                    this.logger.info(`  [DRY RUN] Would update usaw_lifters.lifter_id=${targetLifterId}: membership_number=${memNum}`);
+                                    await this.clearCollidingMembershipNumber(targetLifterId, newInternalId, memNum, session);
                                 }
                                 success = true;
                                 session.completed++;
@@ -393,9 +402,10 @@ class WsoBackfillEngine {
                                         .update({ membership_number: memNum })
                                         .eq('lifter_id', targetLifterId);
                                     if (memErr) {
-                                        this.logger.warn(`  ⚠️ Failed to save membership number on Lifter #${targetLifterId}: ${memErr.message}`);
+                                        this.logger.warn(`  ⚠️ Failed to update usaw_lifters.lifter_id=${targetLifterId} membership_number=${memNum}: ${memErr.message}`);
                                     } else {
-                                        this.logger.info(`  💾 Saved Membership Number ${memNum} for Lifter #${targetLifterId}`);
+                                        this.logger.info(`  💾 Updated usaw_lifters.lifter_id=${targetLifterId}: membership_number=${memNum}`);
+                                        await this.clearCollidingMembershipNumber(targetLifterId, newInternalId, memNum, session);
                                     }
                                 }
 
@@ -406,12 +416,12 @@ class WsoBackfillEngine {
                                     .eq('result_id', result.result_id);
 
                                 if (resUpdErr) {
-                                    this.logger.error(`  ❌ Failed to reassign/enrich result ${result.result_id} to Lifter #${targetLifterId}: ${resUpdErr.message}`);
+                                    this.logger.error(`  ❌ Failed to update usaw_meet_results.result_id=${result.result_id} (lifter_id=${targetLifterId}): ${resUpdErr.message}`);
                                 } else {
-                                    this.logger.info(`  ✅ Reassigned result ${result.result_id} from Lifter ${result.lifter_id} -> Lifter #${targetLifterId} and applied metadata (${Object.keys(metadataUpdate).join(', ') || 'none'})`);
+                                    this.logger.info(`  ✅ Updated usaw_meet_results.result_id=${result.result_id}: lifter_id ${result.lifter_id} -> ${targetLifterId}, columns=[${Object.keys(metadataUpdate).join(', ') || 'none'}]`);
                                     session.reassigned = (session.reassigned || 0) + 1;
                                     if (session.decontaminationActions) {
-                                        session.decontaminationActions.push(`${result.lifter_name} (Meet ${result.meet_id}): Reassigned result ${result.result_id} (Lifter ${result.lifter_id} -> Matched Lifter ${targetLifterId})`);
+                                        session.decontaminationActions.push(`${result.lifter_name} (meet_id=${result.meet_id}): Updated usaw_meet_results.result_id=${result.result_id} (lifter_id ${result.lifter_id} -> ${targetLifterId}, internal_id=${newInternalId})`);
                                     }
                                     if (result.lifter_id && result.lifter_id !== targetLifterId) {
                                         const { count } = await this.supabase
@@ -424,12 +434,12 @@ class WsoBackfillEngine {
                                                 .delete()
                                                 .eq('lifter_id', result.lifter_id);
                                             if (delErr) {
-                                                this.logger.error(`  ❌ Failed to delete orphaned lifter ${result.lifter_id}: ${delErr.message}`);
+                                                this.logger.error(`  ❌ Failed to delete orphaned usaw_lifters.lifter_id=${result.lifter_id}: ${delErr.message}`);
                                             } else {
-                                                this.logger.info(`  🗑️ Deleted orphaned duplicate profile Lifter #${result.lifter_id}`);
+                                                this.logger.info(`  🗑️ Deleted orphaned usaw_lifters.lifter_id=${result.lifter_id} (0 remaining rows in usaw_meet_results)`);
                                                 session.profilesDeleted = (session.profilesDeleted || 0) + 1;
                                                 if (session.decontaminationActions) {
-                                                    session.decontaminationActions.push(`${result.lifter_name}: Deleted empty duplicate profile Lifter ${result.lifter_id}`);
+                                                    session.decontaminationActions.push(`${result.lifter_name}: Deleted orphaned usaw_lifters.lifter_id=${result.lifter_id} (0 remaining rows in usaw_meet_results)`);
                                                 }
                                             }
                                         }
@@ -523,16 +533,14 @@ class WsoBackfillEngine {
             return q;
         };
 
-        // 1. FORCE MODE WITH SCOPE
-        // If --force is used AND we have specific targets (meet or athlete), 
-        // we want to process ALL results matching the scope, regardless of whether they have missing data.
-        const isForcedScope = this.config.force && (this.config.meetIds || this.config.athleteName || this.config.membershipDuplicates);
+        // 1. FORCE MODE WITH SCOPE OR MEMBERSHIP DUPLICATES MODE
+        // If --force is used with specific targets (meet or athlete), or if --membership-duplicates is set,
+        // process ALL results matching the scope regardless of whether they have missing data.
+        const isForcedScope = (this.config.force && (this.config.meetIds || this.config.athleteName)) || this.config.membershipDuplicates;
 
         if (isForcedScope) {
-            this.logger.info('💪 Force Mode with Scope detected: Bypassing "missing data" checks.');
-
             if (this.config.membershipDuplicates) {
-                this.logger.info('🎯 Membership Duplicates Mode: Identifying athletes with colliding membership numbers...');
+                this.logger.info('🎯 Membership Duplicates Mode: Identifying usaw_lifters rows with colliding membership_number values...');
 
                 const { data: lifterData, error: lifterError } = await this.supabase
                     .from('usaw_lifters')
@@ -541,7 +549,7 @@ class WsoBackfillEngine {
                     .filter('membership_number', 'gt', 0);
 
                 if (lifterError) {
-                    this.logger.error(`Failed to fetch lifters for duplication check: ${lifterError.message}`);
+                    this.logger.error(`Failed to query usaw_lifters for membership_number collisions: ${lifterError.message}`);
                 } else {
                     const membershipGroups = {};
                     lifterData.forEach(l => {
@@ -554,16 +562,12 @@ class WsoBackfillEngine {
                     let duplicateCount = 0;
                     Object.entries(membershipGroups).forEach(([mn, ids]) => {
                         if (ids.length > 1) {
-                            // Find the Master (lowest ID with an internal_id is preferred)
-                            // For simplicity, we just sort them and pick the first as master candidate,
-                            // or better, fetch their internal_ids.
-                            // But for the query, we just want results for ALL of them.
                             subordinateIds.push(...ids);
                             duplicateCount++;
                         }
                     });
 
-                    this.logger.info(`  🔍 Found ${duplicateCount} membership numbers shared by ${subordinateIds.length} records.`);
+                    this.logger.info(`  🔍 Found ${duplicateCount} colliding membership_number value(s) shared across ${subordinateIds.length} usaw_lifters row(s).`);
 
                     if (subordinateIds.length > 0) {
                         const batchSize = 100;
@@ -577,6 +581,7 @@ class WsoBackfillEngine {
                     }
                 }
             } else {
+                this.logger.info('💪 Force Mode with Scope detected: Bypassing "missing data" checks.');
                 let q = this.supabase.from('usaw_meet_results');
                 q = baseFilter(q);
 
@@ -681,13 +686,68 @@ class WsoBackfillEngine {
 
         let finalData = Array.from(distinctMap.values());
 
-        // Filter out skip list (unless forced)
-        if (!this.config.force) {
+        // Filter out skip list (unless forced or targeting membership duplicates)
+        if (!this.config.force && !this.config.membershipDuplicates) {
             finalData = finalData.filter(r => !this.skipList.has(r.result_id));
         }
 
         this.logger.info(`✅ Found ${finalData.length} unique results needing processing.`);
         return finalData;
+    }
+
+    async clearCollidingMembershipNumber(verifiedLifterId, verifiedInternalId, membershipNumber, session) {
+        if (!membershipNumber) return;
+
+        let lookupQuery = this.supabase
+            .from('usaw_lifters')
+            .select('lifter_id, athlete_name, internal_id, membership_number')
+            .eq('membership_number', membershipNumber);
+
+        if (verifiedLifterId !== null && verifiedLifterId !== undefined) {
+            lookupQuery = lookupQuery.neq('lifter_id', verifiedLifterId);
+        }
+
+        const { data: collidingRows, error: lookupError } = await lookupQuery;
+
+        if (lookupError) {
+            this.logger.warn(`  ⚠️ Failed to check colliding usaw_lifters.membership_number=${membershipNumber}: ${lookupError.message}`);
+            return;
+        }
+
+        if (!collidingRows || collidingRows.length === 0) return;
+
+        const ownerLabel = verifiedLifterId !== null && verifiedLifterId !== undefined
+            ? `lifter_id=${verifiedLifterId}`
+            : 'new lifter_id';
+
+        for (const row of collidingRows) {
+            // Only clear if the colliding row has a different internal_id (or null internal_id)
+            if (verifiedInternalId && row.internal_id && String(row.internal_id) === String(verifiedInternalId)) {
+                continue;
+            }
+
+            if (this.config.dryRun) {
+                this.logger.info(`  [DRY RUN] Would clear colliding usaw_lifters.membership_number=${membershipNumber} from lifter_id=${row.lifter_id} (internal_id=${row.internal_id || 'null'}); verified owner is ${ownerLabel} (internal_id=${verifiedInternalId || 'null'})`);
+                if (session && session.decontaminationActions) {
+                    session.decontaminationActions.push(`[DRY RUN] usaw_lifters.lifter_id=${row.lifter_id} (internal_id=${row.internal_id || 'null'}): Would clear colliding membership_number=${membershipNumber} (verified owner: ${ownerLabel}, internal_id=${verifiedInternalId || 'null'})`);
+                }
+                continue;
+            }
+
+            const { error: clearError } = await this.supabase
+                .from('usaw_lifters')
+                .update({ membership_number: null })
+                .eq('lifter_id', row.lifter_id);
+
+            if (clearError) {
+                this.logger.warn(`  ⚠️ Failed to clear colliding usaw_lifters.membership_number=${membershipNumber} from lifter_id=${row.lifter_id}: ${clearError.message}`);
+            } else {
+                this.logger.info(`  🧹 Cleared colliding usaw_lifters.membership_number=${membershipNumber} from lifter_id=${row.lifter_id} (internal_id=${row.internal_id || 'null'}); verified owner is ${ownerLabel} (internal_id=${verifiedInternalId || 'null'})`);
+                if (session && session.decontaminationActions) {
+                    session.decontaminationActions.push(`usaw_lifters.lifter_id=${row.lifter_id} (internal_id=${row.internal_id || 'null'}): Cleared colliding membership_number=${membershipNumber} (verified owner: ${ownerLabel}, internal_id=${verifiedInternalId || 'null'})`);
+                }
+            }
+        }
     }
 
     async hasDuplicateNames(lifterName) {

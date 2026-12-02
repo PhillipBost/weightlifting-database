@@ -4,6 +4,11 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Fixed] - 2026-12-01 (Eastern Standard Time)
 
+- **Membership Number Collision Decontamination, `--membership-duplicates` Activation, & Database-Term Logging in Weightlifting State Organization (WSO) Backfill (`scripts/unified-scraper/lib/engines/wso-backfill-engine.js`)**:
+  - Added `clearCollidingMembershipNumber()` so whenever Tier 2 or Tier 1.5 verifies and persists a `membership_number` onto a `usaw_lifters` row, any other `usaw_lifters` row holding the same `membership_number` with a different (or `NULL`) `internal_id` has its stale `membership_number` cleared to `NULL` (with full `--dry-run` preview support), preventing colliding `/usaw/{shard}/{membership_number}.json.gz` shard overwrites.
+  - Updated `queryIncompleteResults()` so `--membership-duplicates` activates the colliding-membership query path directly without requiring `--force` and bypasses the unresolved skip list.
+  - Standardized all decontamination and mutation console logs to use explicit PostgreSQL table and column names (`usaw_lifters.lifter_id`, `usaw_meet_results.result_id`, `internal_id`, `membership_number`, `meet_id`) in place of ambiguous `"Lifter"` labels.
+
 - **Dual-Date Matching Tolerance in Sport80 Homonym Verifier (`scripts/production/verify-homonym-splits-sport80.js`, `scripts/production/lib/homonym-sport80-matcher.js`, `tests/homonym-sport80-verifier.test.js`)**:
   - Updated `loadScorecardsForSiblings()` to preserve both `result_date` (`usaw_meet_results.date`) and `meet_date` (`usaw_meets.Date`) on loaded scorecards instead of discarding `usaw_meet_results.date` when `usaw_meets.Date` is present.
   - Updated `doesScorecardMatchSport80Row()` to pass the date check if Sport80's row date matches either `result_date` or `meet_date` within the existing `±14`-day standard window (`±30` days for Online Qualifiers), preventing false `PARTIAL` (`unmatched_scorecards`) failures when meet-level and result-level dates diverge.
