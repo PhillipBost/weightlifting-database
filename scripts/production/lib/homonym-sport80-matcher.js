@@ -119,11 +119,27 @@ function parseNum(val) {
     return Number.isFinite(n) ? n : null;
 }
 
+function getScorecardCandidateDates(scorecard) {
+    if (!scorecard) return [];
+    const seen = new Set();
+    const dates = [];
+    for (const raw of [scorecard.result_date, scorecard.meet_date, scorecard.date]) {
+        if (raw === null || raw === undefined) continue;
+        const trimmed = String(raw).trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        dates.push(raw);
+    }
+    return dates;
+}
+
 function doesScorecardMatchSport80Row(scorecard, s80Row) {
     if (!scorecard || !s80Row) return false;
 
     if (!meetNamesMatch(scorecard.meet_name, s80Row.name)) return false;
-    if (!datesMatch(scorecard.date, s80Row.date, scorecard.meet_name)) return false;
+    const candidateDates = getScorecardCandidateDates(scorecard);
+    if (candidateDates.length === 0) return false;
+    if (!candidateDates.some(d => datesMatch(d, s80Row.date, scorecard.meet_name))) return false;
     if (!weightClassesMatch(scorecard.weight_class, s80Row.category)) return false;
 
     const dbTotal = parseNum(scorecard.total);
@@ -229,6 +245,9 @@ function reconcileHomonymTicket({
             verifiedByResultId.set(card.result_id, sibling);
             if (card.meet_id != null) {
                 verifiedByMeetDate.set(`${card.meet_id}|${card.date || ''}`, sibling);
+                for (const d of getScorecardCandidateDates(card)) {
+                    verifiedByMeetDate.set(`${card.meet_id}|${String(d).trim()}`, sibling);
+                }
             }
 
             if (Number(sibling.lifter_id) === Number(card.lifter_id)) {

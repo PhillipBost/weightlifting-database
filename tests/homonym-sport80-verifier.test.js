@@ -64,6 +64,60 @@ describe('homonym-sport80-matcher v1.0', () => {
             expect(doesScorecardMatchSport80Row(card, { ...matching, total: 198 })).toBe(false);
             expect(doesScorecardMatchSport80Row(card, { ...matching, bodyweight: 64.0 })).toBe(false);
         });
+
+        test('matches when Sport80 date aligns with either result_date or meet_date within tolerance', () => {
+            const s80Row = {
+                name: '2015 Wisconsin LWC Championship',
+                date: '2015-04-19',
+                category: "Open Men's 85kg",
+                total: 220
+            };
+
+            // meet_date is 91 days stale (2015-01-18), but result_date matches Sport80 (2015-04-19)
+            expect(doesScorecardMatchSport80Row({
+                meet_name: '2015 Wisconsin LWC Championship',
+                date: '2015-01-18',
+                meet_date: '2015-01-18',
+                result_date: '2015-04-19',
+                weight_class: '85kg',
+                total: '220'
+            }, s80Row)).toBe(true);
+
+            // result_date is stale/corrupted, but meet_date matches Sport80 within ±14 days
+            expect(doesScorecardMatchSport80Row({
+                meet_name: '2015 Wisconsin LWC Championship',
+                date: '2015-04-15',
+                meet_date: '2015-04-15',
+                result_date: '1991-07-26',
+                weight_class: '85kg',
+                total: '220'
+            }, s80Row)).toBe(true);
+
+            // Neither result_date nor meet_date is within ±14 days
+            expect(doesScorecardMatchSport80Row({
+                meet_name: '2015 Wisconsin LWC Championship',
+                date: '2015-01-18',
+                meet_date: '2015-01-18',
+                result_date: '2015-06-01',
+                weight_class: '85kg',
+                total: '220'
+            }, s80Row)).toBe(false);
+
+            // Online qualifier preserves ±30-day window across result_date and meet_date
+            expect(doesScorecardMatchSport80Row({
+                meet_name: '2024 AO Online Qualifier',
+                date: '2024-06-01',
+                meet_date: '2024-01-01',
+                result_date: '2024-06-01',
+                weight_class: '85kg',
+                total: '220'
+            }, {
+                name: '2024 AO Online Qualifier',
+                date: '2024-06-29',
+                category: "Open Men's 85kg",
+                total: 220
+            })).toBe(true);
+        });
     });
 
     describe('Ticket reconciliation and status classification', () => {
@@ -203,6 +257,48 @@ describe('homonym-sport80-matcher v1.0', () => {
 
             expect(verification.status).toBe('SCRAPE_ERROR');
             expect(verification.batch_approvable).toBe(false);
+        });
+
+        test('promotes ticket to VERIFIED_COMPLETE when meet_date and result_date diverge but result_date matches Sport80', () => {
+            const histories = new Map([
+                ['5001', { scrape_status: 'OK', scraped_gender: 'M', meets: [{ name: 'Spring Open', date: '2024-03-10', category: "Open Men's 85kg", total: 210 }] }],
+                ['5002', { scrape_status: 'OK', scraped_gender: 'M', meets: [{ name: '2015 Wisconsin LWC Championship', date: '2015-04-19', category: "Open Men's 85kg", total: 220 }] }]
+            ]);
+            const scorecards = [
+                { result_id: 1, lifter_id: 101, meet_id: 10, meet_name: 'Spring Open', date: '2024-03-10', result_date: '2024-03-10', meet_date: '2024-03-10', weight_class: '85kg', total: '210' },
+                { result_id: 19415, lifter_id: 101, meet_id: 186, meet_name: '2015 Wisconsin LWC Championship', date: '2015-04-19', result_date: '2015-04-19', meet_date: '2015-01-18', weight_class: '85kg', total: '220' }
+            ];
+            const existingSplitPlan = {
+                originalAthleteName: 'Jane Doe',
+                splits: [
+                    { lifter_id: 101, membershipNumber: '100001', competitions: [10] },
+                    { lifter_id: 202, membershipNumber: '200002', competitions: [] }
+                ],
+                unidentifiedCompetitions: [
+                    { meet_id: 186, date: '2015-01-18' }
+                ]
+            };
+
+            const { verification, updatedSplitPlan } = reconcileHomonymTicket({
+                siblings,
+                scorecards,
+                sport80HistoriesByInternalId: histories,
+                existingSplitPlan
+            });
+
+            expect(verification.status).toBe('VERIFIED_COMPLETE');
+            expect(verification.batch_approvable).toBe(true);
+            expect(verification.totals.unmatched).toBe(0);
+            expect(verification.reassignments).toHaveLength(1);
+            expect(verification.reassignments[0]).toMatchObject({
+                result_id: 19415,
+                from_lifter_id: 101,
+                to_lifter_id: 202
+            });
+            expect(updatedSplitPlan.unidentifiedCompetitions[0]).toMatchObject({
+                assigned_lifter_id: 202,
+                sport80_verified: true
+            });
         });
     });
 });

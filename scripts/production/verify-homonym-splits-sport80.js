@@ -22,6 +22,7 @@
  *   --limit=<number>         Maximum pending tickets to process (default: 25)
  *   --queue-id=<id>          Target a single admin_review_queue.id
  *   --athlete-name=<name>    Target tickets matching athlete name (case-insensitive)
+ *   --only-status=<status>   Target tickets with existing sport80_verification.status (e.g. PARTIAL)
  *   --re-verify              Re-scrape tickets that already have sport80_verification
  *   --delay=<ms>             Polite delay between member-page navigations (default: 1000)
  *   --verbose, -v            Print per-scorecard matching breakdown
@@ -353,7 +354,9 @@ async function loadScorecardsForSiblings(siblingIds) {
                 lifter_id: r.lifter_id,
                 meet_id: r.meet_id,
                 meet_name: r.usaw_meets?.Meet || r.meet_name || null,
-                date: r.usaw_meets?.Date || r.date || null,
+                date: r.date || r.usaw_meets?.Date || null,
+                result_date: r.date || null,
+                meet_date: r.usaw_meets?.Date || null,
                 weight_class: r.weight_class || null,
                 body_weight_kg: r.body_weight_kg ?? null,
                 best_snatch: r.best_snatch ?? null,
@@ -370,7 +373,7 @@ async function main() {
     const startTime = Date.now();
     const args = minimist(process.argv.slice(2), {
         boolean: ['dry-run', 're-verify', 'skip-verified', 'verbose'],
-        string: ['queue-id', 'athlete-name'],
+        string: ['queue-id', 'athlete-name', 'only-status'],
         alias: { d: 'dry-run', v: 'verbose' },
         default: { limit: 25, delay: 1000, 'skip-verified': true }
     });
@@ -380,9 +383,10 @@ async function main() {
     const isVerbose = args.verbose === true;
     const targetQueueId = args['queue-id'] ? String(args['queue-id']).trim() : null;
     const athleteNameFilter = args['athlete-name'] ? String(args['athlete-name']).trim() : null;
+    const onlyStatusFilter = args['only-status'] ? String(args['only-status']).trim().toUpperCase() : null;
     const batchLimit = parseInt(args.limit, 10) || 25;
     const delayMs = parseInt(args.delay, 10) || 1000;
-    const skipVerified = !isReVerify && !targetQueueId && args['skip-verified'] !== false;
+    const skipVerified = !isReVerify && !targetQueueId && !onlyStatusFilter && args['skip-verified'] !== false;
 
     console.log('\n================================================================');
     console.log(`[HOMONYM SPORT80 VERIFIER] Starting (${VERIFICATION_VERSION})`);
@@ -391,6 +395,7 @@ async function main() {
     console.log(`Skip Verified:  ${skipVerified}`);
     if (targetQueueId) console.log(`Target Queue:   ${targetQueueId}`);
     if (athleteNameFilter) console.log(`Athlete Filter: "${athleteNameFilter}"`);
+    if (onlyStatusFilter) console.log(`Status Filter:  ${onlyStatusFilter}`);
     console.log('================================================================\n');
 
     // Fetch pending homonym_split tickets (paginated so --skip-verified always fills batchLimit)
@@ -405,9 +410,11 @@ async function main() {
         }
     );
 
-    const eligible = skipVerified
-        ? allPending.filter(t => !t.evidence?.sport80_verification)
-        : allPending;
+    const eligible = onlyStatusFilter
+        ? allPending.filter(t => String(t.evidence?.sport80_verification?.status || '').toUpperCase() === onlyStatusFilter)
+        : (skipVerified
+            ? allPending.filter(t => !t.evidence?.sport80_verification)
+            : allPending);
 
     const tickets = targetQueueId ? eligible : eligible.slice(0, batchLimit);
 

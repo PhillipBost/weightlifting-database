@@ -2,6 +2,13 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2026-12-01 (Eastern Standard Time)
+
+- **Dual-Date Matching Tolerance in Sport80 Homonym Verifier (`scripts/production/verify-homonym-splits-sport80.js`, `scripts/production/lib/homonym-sport80-matcher.js`, `tests/homonym-sport80-verifier.test.js`)**:
+  - Updated `loadScorecardsForSiblings()` to preserve both `result_date` (`usaw_meet_results.date`) and `meet_date` (`usaw_meets.Date`) on loaded scorecards instead of discarding `usaw_meet_results.date` when `usaw_meets.Date` is present.
+  - Updated `doesScorecardMatchSport80Row()` to pass the date check if Sport80's row date matches either `result_date` or `meet_date` within the existing `±14`-day standard window (`±30` days for Online Qualifiers), preventing false `PARTIAL` (`unmatched_scorecards`) failures when meet-level and result-level dates diverge.
+  - Indexed `verifiedByMeetDate` across all candidate scorecard dates in `reconcileHomonymTicket()`, added `--only-status=<status>` filtering to `verify-homonym-splits-sport80.js` for targeted re-verification passes, and added unit test coverage in `tests/homonym-sport80-verifier.test.js`.
+
 ## [Added] - 2026-11-30 (Eastern Standard Time)
 
 - **New Homonym Lifter Provisioning in Unified Scraper Weightlifting State Organization (WSO) Backfill (`scripts/production/database-importer-custom.js`, `scripts/unified-scraper/lib/engines/wso-backfill-engine.js`)**:
