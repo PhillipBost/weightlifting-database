@@ -4,6 +4,11 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Fixed] - 2026-12-02 (Eastern Standard Time)
 
+- **Whitespace-Normalized Lifter Matching & Guarded Duplicate `internal_id` Consolidation (`scripts/unified-scraper/lib/engines/wso-backfill-engine.js`, `scripts/production/database-importer.js`, `scripts/production/database-importer-custom.js`)**:
+  - Updated `findOrCreateLifter()` in both USA Weightlifting (USAW) importers (`database-importer.js`, `database-importer-custom.js`) to collapse repeated spaces via `.replace(/\s+/g, ' ').trim()`, query both single-spaced and legacy double-spaced variants case-insensitively (`ilike`), and compare names using whitespace-collapsed case-insensitive equality when matching by `internal_id`, preventing new `"First  Last"` vs `"First Last"` duplicate `usaw_lifters` rows.
+  - Updated `hasDuplicateNames()` and `findLiftersWithSameName()` in `WsoBackfillEngine` to normalize whitespace across single-spaced and double-spaced variants and deduplicated repeated Tier 2 scrapes of the same `internal_id`.
+  - Added `consolidateDuplicateInternalId()` in `WsoBackfillEngine` to safely merge duplicate `usaw_lifters` rows sharing a verified `internal_id` onto the canonical single-spaced `lifter_id` (only when normalized names match and `membership_number` values do not conflict, skipping divergent/conflicting rows for manual review).
+
 - **Positive-Total-First Ordering & Direct Tier 2 Routing for `Total = 0` Results in Weightlifting State Organization (WSO) Backfill (`scripts/unified-scraper/lib/engines/wso-backfill-engine.js`)**:
   - Sorted `WsoBackfillEngine.run()` results so all `total > 0` rows are processed before zero/null-total rows, ensuring all homonym `usaw_lifters` rows and `internal_id` values are provisioned via Tier 1.5 before any `total = 0` result runs Tier 2 member-page verification.
   - Routed zero/null-total results directly to Tier 2 member-page verification across all same-name `usaw_lifters` rows and skipped redundant initial Tier 1, post-Tier-2 Tier 1 metadata, and Tier 1 Discovery division-rankings scrapes (which never list `total = 0` bomb-outs).

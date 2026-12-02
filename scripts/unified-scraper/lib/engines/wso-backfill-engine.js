@@ -77,6 +77,9 @@ class WsoBackfillEngine {
                     if (tier1Result && (tier1Result.isNewLifterCandidate || tier1Result.resolvedGloballyByInternalId)) {
                         success = await this.handleDiscoveredLifterFromTier1(result, tier1Result, session);
                     } else if (tier1Result) {
+                        if (tier1Result.scrapedData && tier1Result.scrapedData.internalId) {
+                            await this.consolidateDuplicateInternalId(tier1Result.scrapedData.internalId, session);
+                        }
                         success = true;
                         session.completed++;
                         this.logger.info(`✅ Tier 1 success for ${result.lifter_name}`);
@@ -91,11 +94,15 @@ class WsoBackfillEngine {
                     this.logger.info(`Attempting Tier 2 (Member Page) for ${result.lifter_name}...`);
 
                     // We need the internal_id to run Tier 2
-                    // Fetch lifter(s) with this name
+                    // Fetch lifter(s) with this name (normalized across single/double spaces)
                     lifters = await this.findLiftersWithSameName(result.lifter_name);
+                    const checkedInternalIds = new Set();
 
                     for (const lifter of lifters) {
                         if (!lifter.internal_id) continue;
+                        const internalIdKey = String(lifter.internal_id);
+                        if (checkedInternalIds.has(internalIdKey)) continue;
+                        checkedInternalIds.add(internalIdKey);
 
                         const resultVerification = await verifyLifterParticipationInMeet(
                             lifter.internal_id,
@@ -110,6 +117,15 @@ class WsoBackfillEngine {
                         if (resultVerification.verified) {
                             // Identity Verified via Tier 2
                             this.logger.info(`✅ Tier 2 verified participation for "${result.lifter_name}" (usaw_lifters.lifter_id=${lifter.lifter_id}, internal_id=${lifter.internal_id})`);
+
+                            // Safely consolidate any whitespace/case duplicate usaw_lifters rows sharing this verified internal_id
+                            const consolidation = await this.consolidateDuplicateInternalId(lifter.internal_id, session);
+                            if (consolidation.canonicalLifterId && consolidation.canonicalLifterId !== lifter.lifter_id) {
+                                lifter.lifter_id = consolidation.canonicalLifterId;
+                            }
+                            if (!this.config.dryRun && consolidation.mergedFromIds.has(result.lifter_id)) {
+                                result.lifter_id = consolidation.canonicalLifterId;
+                            }
 
                             // METADATA UPDATE: Membership Number
                             let clearedLifters = [];
@@ -1000,21 +1016,192 @@ class WsoBackfillEngine {
         this.logger.warn(`  ⚠️ Exhausted ${candidates.length} remaining usaw_meet_results row(s) for usaw_lifters.lifter_id=${lifterId} (internal_id=${internalId || 'null'}) without recovering membership_number.`);
     }
 
-    async hasDuplicateNames(lifterName) {
-        const { data } = await this.supabase
+    normalizeNameForComparison(name) {
+        return String(name || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    }
+
+    buildNameVariants(lifterName) {
+        const collapsed = String(lifterName || '').replace(/\s+/g, ' ').trim();
+        if (!collapsed) return [];
+        const variants = new Set([collapsed]);
+        const doubleSpaced = collapsed.replace(/ /g, '  ');
+        if (doubleSpaced !== collapsed) variants.add(doubleSpaced);
+        if (lifterName && lifterName.trim()) variants.add(lifterName.trim());
+        return Array.from(variants);
+    }
+
+    async consolidateDuplicateInternalId(internalId, session) {
+        const result = { canonicalLifterId: null, mergedFromIds: new Set() };
+        if (!internalId) return result;
+
+        const { data: rows, error: fetchErr } = await this.supabase
             .from('usaw_lifters')
-            .select('lifter_id')
-            .eq('athlete_name', lifterName);
-        return data && data.length > 1;
+            .select('lifter_id, athlete_name, internal_id, membership_number')
+            .eq('internal_id', internalId);
+
+        if (fetchErr) {
+            this.logger.warn(`  ⚠️ Failed to check duplicate usaw_lifters rows for internal_id=${internalId}: ${fetchErr.message}`);
+            return result;
+        }
+
+        if (!rows || rows.length === 0) return result;
+        if (rows.length === 1) {
+            result.canonicalLifterId = rows[0].lifter_id;
+            return result;
+        }
+
+        // Choose canonical row: prefer clean single-spaced athlete_name, then non-null membership_number, then lowest lifter_id
+        const sorted = [...rows].sort((a, b) => {
+            const aClean = !/\s{2,}/.test(String(a.athlete_name || '')) ? 1 : 0;
+            const bClean = !/\s{2,}/.test(String(b.athlete_name || '')) ? 1 : 0;
+            if (aClean !== bClean) return bClean - aClean;
+
+            const aHasMem = a.membership_number ? 1 : 0;
+            const bHasMem = b.membership_number ? 1 : 0;
+            if (aHasMem !== bHasMem) return bHasMem - aHasMem;
+
+            return Number(a.lifter_id) - Number(b.lifter_id);
+        });
+
+        const canonical = sorted[0];
+        result.canonicalLifterId = canonical.lifter_id;
+        const canonicalNormName = this.normalizeNameForComparison(canonical.athlete_name);
+
+        for (let i = 1; i < sorted.length; i++) {
+            const dup = sorted[i];
+            const dupNormName = this.normalizeNameForComparison(dup.athlete_name);
+
+            const namesMatch = canonicalNormName && dupNormName && canonicalNormName === dupNormName;
+            const memConflicts = Boolean(
+                canonical.membership_number &&
+                dup.membership_number &&
+                String(canonical.membership_number).trim() !== String(dup.membership_number).trim()
+            );
+
+            if (!namesMatch || memConflicts) {
+                this.logger.warn(`  ⚠️ Skipping usaw_lifters consolidation for internal_id=${internalId} between lifter_id=${canonical.lifter_id} ("${canonical.athlete_name}", membership_number=${canonical.membership_number || 'null'}) and lifter_id=${dup.lifter_id} ("${dup.athlete_name}", membership_number=${dup.membership_number || 'null'}): ${memConflicts ? 'conflicting membership_number' : 'divergent athlete_name'} requires manual review`);
+                continue;
+            }
+
+            if (this.config.dryRun) {
+                this.logger.info(`  [DRY RUN] Would consolidate duplicate usaw_lifters.lifter_id=${dup.lifter_id} ("${dup.athlete_name}") -> canonical lifter_id=${canonical.lifter_id} ("${canonical.athlete_name}") for internal_id=${internalId}`);
+                if (session && session.decontaminationActions) {
+                    session.decontaminationActions.push(`[DRY RUN] internal_id=${internalId}: Would consolidate usaw_lifters.lifter_id=${dup.lifter_id} ("${dup.athlete_name}") -> lifter_id=${canonical.lifter_id} ("${canonical.athlete_name}")`);
+                }
+                continue;
+            }
+
+            // Preserve membership_number on canonical row if canonical is missing it
+            if (!canonical.membership_number && dup.membership_number) {
+                const { error: memCopyErr } = await this.supabase
+                    .from('usaw_lifters')
+                    .update({ membership_number: dup.membership_number })
+                    .eq('lifter_id', canonical.lifter_id);
+                if (!memCopyErr) {
+                    canonical.membership_number = dup.membership_number;
+                    this.logger.info(`  💾 Copied membership_number=${dup.membership_number} onto canonical usaw_lifters.lifter_id=${canonical.lifter_id}`);
+                }
+            }
+
+            // Reassign all usaw_meet_results rows from dup.lifter_id -> canonical.lifter_id
+            const { data: dupResults, error: dupResErr } = await this.supabase
+                .from('usaw_meet_results')
+                .select('result_id, meet_id')
+                .eq('lifter_id', dup.lifter_id);
+
+            if (dupResErr) {
+                this.logger.error(`  ❌ Failed to query usaw_meet_results for duplicate usaw_lifters.lifter_id=${dup.lifter_id}: ${dupResErr.message}`);
+                continue;
+            }
+
+            let movedCount = 0;
+            let deletedConflictCount = 0;
+            for (const r of (dupResults || [])) {
+                const { error: updErr } = await this.supabase
+                    .from('usaw_meet_results')
+                    .update({ lifter_id: canonical.lifter_id })
+                    .eq('result_id', r.result_id);
+
+                if (updErr) {
+                    if (updErr.message && updErr.message.includes('unique constraint')) {
+                        const { error: delResErr } = await this.supabase
+                            .from('usaw_meet_results')
+                            .delete()
+                            .eq('result_id', r.result_id);
+                        if (delResErr) {
+                            this.logger.error(`  ❌ Failed to delete conflicting usaw_meet_results.result_id=${r.result_id}: ${delResErr.message}`);
+                        } else {
+                            deletedConflictCount++;
+                            session.duplicatesDeleted = (session.duplicatesDeleted || 0) + 1;
+                            if (session && session.decontaminationActions) {
+                                session.decontaminationActions.push(`${canonical.athlete_name} (meet_id=${r.meet_id}): Deleted conflicting usaw_meet_results.result_id=${r.result_id} during internal_id=${internalId} consolidation (lifter_id=${dup.lifter_id} -> ${canonical.lifter_id})`);
+                            }
+                        }
+                    } else {
+                        this.logger.error(`  ❌ Failed to update usaw_meet_results.result_id=${r.result_id} (lifter_id ${dup.lifter_id} -> ${canonical.lifter_id}): ${updErr.message}`);
+                    }
+                } else {
+                    movedCount++;
+                    session.reassigned = (session.reassigned || 0) + 1;
+                    if (session && session.decontaminationActions) {
+                        session.decontaminationActions.push(`${canonical.athlete_name} (meet_id=${r.meet_id}): Updated usaw_meet_results.result_id=${r.result_id} (lifter_id ${dup.lifter_id} -> ${canonical.lifter_id}, internal_id=${internalId})`);
+                    }
+                }
+            }
+
+            result.mergedFromIds.add(dup.lifter_id);
+            this.logger.info(`  ♻️ Consolidated usaw_lifters.lifter_id=${dup.lifter_id} ("${dup.athlete_name}") -> canonical lifter_id=${canonical.lifter_id} ("${canonical.athlete_name}") for internal_id=${internalId} (moved=${movedCount}, conflicts_deleted=${deletedConflictCount})`);
+
+            // Delete duplicate usaw_lifters row if 0 remaining results
+            const { count: remainingCount } = await this.supabase
+                .from('usaw_meet_results')
+                .select('*', { count: 'exact', head: true })
+                .eq('lifter_id', dup.lifter_id);
+
+            if (remainingCount === 0) {
+                const { error: delLifterErr } = await this.supabase
+                    .from('usaw_lifters')
+                    .delete()
+                    .eq('lifter_id', dup.lifter_id);
+
+                if (delLifterErr) {
+                    this.logger.error(`  ❌ Failed to delete consolidated usaw_lifters.lifter_id=${dup.lifter_id}: ${delLifterErr.message}`);
+                } else {
+                    this.logger.info(`  🗑️ Deleted duplicate usaw_lifters.lifter_id=${dup.lifter_id} (0 remaining rows in usaw_meet_results)`);
+                    session.profilesDeleted = (session.profilesDeleted || 0) + 1;
+                    if (session && session.decontaminationActions) {
+                        session.decontaminationActions.push(`${canonical.athlete_name}: Deleted duplicate usaw_lifters.lifter_id=${dup.lifter_id} (consolidated into lifter_id=${canonical.lifter_id}, internal_id=${internalId})`);
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
+
+    async hasDuplicateNames(lifterName) {
+        const lifters = await this.findLiftersWithSameName(lifterName);
+        return lifters.length > 1;
     }
 
     async findLiftersWithSameName(lifterName) {
+        const variants = this.buildNameVariants(lifterName);
+        if (variants.length === 0) return [];
+
+        const orFilters = variants.map(v => `athlete_name.ilike.${v}`).join(',');
         const { data } = await this.supabase
             .from('usaw_lifters')
             .select('lifter_id, athlete_name, internal_id')
-            .eq('athlete_name', lifterName)
+            .or(orFilters);
 
-        return data || [];
+        const rows = data || [];
+        rows.sort((a, b) => {
+            const aClean = !/\s{2,}/.test(String(a.athlete_name || '')) ? 1 : 0;
+            const bClean = !/\s{2,}/.test(String(b.athlete_name || '')) ? 1 : 0;
+            if (aClean !== bClean) return bClean - aClean;
+            return Number(a.lifter_id) - Number(b.lifter_id);
+        });
+        return rows;
     }
 
     loadUnresolvedList() {

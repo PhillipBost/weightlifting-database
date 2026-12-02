@@ -2418,10 +2418,12 @@ class MatchingLogger {
 }
 
 async function findOrCreateLifter(lifterName, browser, additionalData = {}) {
-    const cleanName = lifterName?.toString().trim();
+    const cleanName = lifterName?.toString().replace(/\s+/g, ' ').trim();
     if (!cleanName) {
         throw new Error('Lifter name is required');
     }
+    const normalizeNameCmp = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const cleanNameNorm = normalizeNameCmp(cleanName);
 
     // Initialize structured logging
     const logger = new MatchingLogger(cleanName, additionalData);
@@ -2486,8 +2488,8 @@ async function findOrCreateLifter(lifterName, browser, additionalData = {}) {
                 console.log(`  ❌ DUPLICATE DETECTION: Found ${internalIdLifters.length} lifters with internal_id ${additionalData.internal_id}`);
                 console.log(`  📋 Duplicate lifters: ${internalIdLifters.map(l => `${l.athlete_name} (ID: ${l.lifter_id})`).join(', ')}`);
 
-                // Check if any of them match the current name
-                const nameMatch = internalIdLifters.find(l => l.athlete_name === cleanName);
+                // Check if any of them match the current name (whitespace-collapsed, case-insensitive)
+                const nameMatch = internalIdLifters.find(l => normalizeNameCmp(l.athlete_name) === cleanNameNorm);
                 if (nameMatch) {
                     logger.logFinalResult(nameMatch, 'internal_id_with_name_disambiguation');
                     console.log(`  ✅ Using name-matching duplicate: ${cleanName} (ID: ${nameMatch.lifter_id})`);
@@ -2504,8 +2506,8 @@ async function findOrCreateLifter(lifterName, browser, additionalData = {}) {
             } else if (internalIdLifters && internalIdLifters.length === 1) {
                 const existingLifter = internalIdLifters[0];
 
-                // Check if names match
-                if (existingLifter.athlete_name === cleanName) {
+                // Check if names match (whitespace-collapsed, case-insensitive)
+                if (normalizeNameCmp(existingLifter.athlete_name) === cleanNameNorm) {
                     logger.logFinalResult(existingLifter, 'internal_id_exact_match');
                     console.log(`  ✅ Found exact match by internal_id: ${cleanName} (ID: ${existingLifter.lifter_id})`);
                     return existingLifter;
@@ -2536,17 +2538,22 @@ async function findOrCreateLifter(lifterName, browser, additionalData = {}) {
         });
     }
 
-    // Find ALL existing lifters by name (not just one)
+    // Find ALL existing lifters by name (matching both single-space and legacy double-space variants case-insensitively)
     logger.log('name_query', {
         message: `Querying by athlete name: "${cleanName}"`,
         athlete_name: cleanName,
         query_type: 'name_based'
     });
 
+    const doubleSpacedName = cleanName.replace(/ /g, '  ');
+    const nameFilters = doubleSpacedName !== cleanName
+        ? `athlete_name.ilike.${cleanName},athlete_name.ilike.${doubleSpacedName}`
+        : `athlete_name.ilike.${cleanName}`;
+
     const { data: existingLifters, error: findError } = await supabase
         .from('usaw_lifters')
         .select('lifter_id, athlete_name, internal_id')
-        .eq('athlete_name', cleanName);
+        .or(nameFilters);
 
     if (findError) {
         logger.logError(new Error(`Error finding lifter: ${findError.message}`), 'name_query');

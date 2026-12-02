@@ -502,18 +502,23 @@ async function runSport80MemberUrlVerification(lifterName, potentialLifterIds, t
 
 // Meet results import functions (adapted from meet_file_importer.js)
 async function findOrCreateLifter(lifterName, additionalData = {}) {
-    const cleanName = lifterName?.toString().trim();
+    const cleanName = lifterName?.toString().replace(/\s+/g, ' ').trim();
     if (!cleanName) {
         throw new Error('Lifter name is required');
     }
 
     console.log(`  🔍 Looking for lifter: "${cleanName}"`);
 
-    // Find ALL existing lifters by name (not just one)
+    // Find ALL existing lifters by name (matching both single-space and legacy double-space variants case-insensitively)
+    const doubleSpacedName = cleanName.replace(/ /g, '  ');
+    const nameFilters = doubleSpacedName !== cleanName
+        ? `athlete_name.ilike.${cleanName},athlete_name.ilike.${doubleSpacedName}`
+        : `athlete_name.ilike.${cleanName}`;
+
     const { data: existingLifters, error: findError } = await supabase
         .from('usaw_lifters')
         .select('lifter_id, athlete_name, internal_id')
-        .eq('athlete_name', cleanName);
+        .or(nameFilters);
 
     if (findError) {
         throw new Error(`Error finding lifter: ${findError.message}`);
