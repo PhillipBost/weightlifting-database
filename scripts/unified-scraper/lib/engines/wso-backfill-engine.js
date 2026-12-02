@@ -28,6 +28,14 @@ class WsoBackfillEngine {
             return;
         }
 
+        // Process positive-total results before zero/null-total results so Tier 1.5 discovers
+        // and provisions all homonym usaw_lifters rows before total=0 results run Tier 2.
+        results.sort((a, b) => {
+            const aPos = parseFloat(a.total) > 0 ? 1 : 0;
+            const bPos = parseFloat(b.total) > 0 ? 1 : 0;
+            return bPos - aPos;
+        });
+
         this.logger.info(`Processing ${results.length} results...`);
 
         for (const result of results) {
@@ -35,6 +43,7 @@ class WsoBackfillEngine {
             try {
                 // Determine potential lifter IDs (if we need them for Tier 1.5/2)
                 const potentialLifterIds = result.lifter_id ? [result.lifter_id] : [];
+                const hasPositiveTotal = parseFloat(result.total) > 0;
 
                 // Check for duplicates
                 const hasDuplicates = await this.hasDuplicateNames(result.lifter_name);
@@ -43,7 +52,9 @@ class WsoBackfillEngine {
 
                 // TIER 1 & 1.5: Division Rankings via Base64 URL
                 // We use the shared implementation which does batch enrichment
-                if (!hasDuplicates) {
+                if (!hasPositiveTotal) {
+                    this.logger.info(`Zero/missing total for "${result.lifter_name}" (usaw_meet_results.result_id=${result.result_id}, meet_id=${result.meet_id}); skipping Tier 1 rankings lookup and proceeding directly to Tier 2`);
+                } else if (!hasDuplicates) {
                     this.logger.info(`Running Tier 1 for ${result.lifter_name}...`);
                     const tier1Result = await runBase64UrlLookupProtocol(
                         result.lifter_name,
@@ -230,6 +241,13 @@ class WsoBackfillEngine {
                                 this.logger.info(`  🔄 Inferred Age Category from Tier 2 metadata: ${lookupCategory}`);
                             }
 
+                            if (!hasPositiveTotal) {
+                                success = true;
+                                session.completedWithoutMetadata++;
+                                this.logger.info(`ℹ️ Identity verified via Tier 2 for "${result.lifter_name}" (usaw_lifters.lifter_id=${lifter.lifter_id}); skipping Tier 1 metadata lookup because total=0 is not listed in Sport80 division rankings`);
+                                break;
+                            }
+
                             // NOW: Re-run Tier 1 (rankings) with the specific verified lifter_id to get metadata
                             this.logger.info(`Running Tier 1 (Base64) with verified usaw_lifters.lifter_id=${lifter.lifter_id}${metaMsg}...`);
 
@@ -265,7 +283,7 @@ class WsoBackfillEngine {
                     }
                 }
 
-                if (!success && lifters.length > 0) {
+                if (!success && lifters.length > 0 && hasPositiveTotal) {
                     this.logger.info(`⚠️ Tier 2 failed/skipped. Attempting Tier 1 Discovery for ${lifters.length} candidates...`);
 
                     // Use the result's category or infer from gender if possible (defaulting to Open if desperate)

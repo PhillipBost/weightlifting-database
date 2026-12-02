@@ -2,6 +2,12 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2026-12-02 (Eastern Standard Time)
+
+- **Positive-Total-First Ordering & Direct Tier 2 Routing for `Total = 0` Results in Weightlifting State Organization (WSO) Backfill (`scripts/unified-scraper/lib/engines/wso-backfill-engine.js`)**:
+  - Sorted `WsoBackfillEngine.run()` results so all `total > 0` rows are processed before zero/null-total rows, ensuring all homonym `usaw_lifters` rows and `internal_id` values are provisioned via Tier 1.5 before any `total = 0` result runs Tier 2 member-page verification.
+  - Routed zero/null-total results directly to Tier 2 member-page verification across all same-name `usaw_lifters` rows and skipped redundant initial Tier 1, post-Tier-2 Tier 1 metadata, and Tier 1 Discovery division-rankings scrapes (which never list `total = 0` bomb-outs).
+
 ## [Fixed] - 2026-12-01 (Eastern Standard Time)
 
 - **Single-Candidate Homonym Overwrite Guard & Provisioning in Tier 1 Backfill (`scripts/production/database-importer-custom.js`, `scripts/unified-scraper/lib/engines/wso-backfill-engine.js`)**:
