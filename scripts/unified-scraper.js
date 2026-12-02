@@ -39,7 +39,7 @@ class UnifiedScraperCLI {
             boolean: [
                 'dry-run', 'force', 'help', 'version', 'analyze-only', 'no-metadata',
                 'missing-wso', 'missing-club', 'missing-age', 'missing-gender', 'missing-rank', 'missing-membership', 'missing-internal-id',
-                'exclude-zero-total', 'membership-duplicates'
+                'exclude-zero-total', 'membership-duplicates', 'internal-id-duplicates'
             ],
             alias: {
                 'm': 'mode',
@@ -95,6 +95,8 @@ Mode: wso
   --missing-rank          Target results missing National Rank
   --missing-membership    Target results missing Lifter Membership Number
   --missing-internal-id   Target results missing Lifter Internal ID (Sport80 ID)
+  --membership-duplicates Target lifters sharing a duplicate membership_number
+  --internal-id-duplicates Consolidate whitespace/case duplicate internal_id rows and stage divergent collisions to admin_review_queue
 
 Mode: gaps
   --start-id <n>          Start meet ID
@@ -133,6 +135,7 @@ Mode: gaps
             args.missingRank = args['missing-rank'];
             args.missingMembership = args['missing-membership'];
             args.membershipDuplicates = args['membership-duplicates'];
+            args.internalIdDuplicates = args['internal-id-duplicates'];
             args.missingInternalId = args['missing-internal-id'];
             args.excludeZeroTotal = args['exclude-zero-total'];
 
@@ -188,18 +191,55 @@ Mode: gaps
             await engine.run(session);
 
             session.complete();
-            this.logger.info(`Session completed in ${session.getDuration()}ms`);
+            const durationMs = session.getDuration();
+            this.logger.info(`Session completed in ${durationMs}ms`);
             this.logger.info(`Stats: Completed=${session.completed}, Partial(No Metadata)=${session.completedWithoutMetadata}, Failed=${session.failed}, Skipped=${session.skipped}`);
             const hasDecontamination = (session.reassigned || 0) > 0
                 || (session.duplicatesDeleted || 0) > 0
                 || (session.profilesDeleted || 0) > 0
+                || (session.stagedForReview || 0) > 0
                 || (session.decontaminationActions && session.decontaminationActions.length > 0);
             if (hasDecontamination) {
-                this.logger.info(`Decontamination: Reassigned=${session.reassigned || 0}, DuplicatesDeleted=${session.duplicatesDeleted || 0}, ProfilesDeleted=${session.profilesDeleted || 0}`);
+                this.logger.info(`Decontamination: Reassigned=${session.reassigned || 0}, DuplicatesDeleted=${session.duplicatesDeleted || 0}, ProfilesDeleted=${session.profilesDeleted || 0}, StagedForReview=${session.stagedForReview || 0}`);
                 for (const action of (session.decontaminationActions || [])) {
                     this.logger.info(`  - ${action}`);
                 }
             }
+
+            const processedCount = session.processed || (session.completed + session.completedWithoutMetadata + session.failed + session.skipped);
+            const summaryPayload = {
+                mode: config.mode,
+                dryRun: Boolean(config.dryRun),
+                processed: processedCount,
+                completed: session.completed || 0,
+                skipped: session.skipped || 0,
+                failed: session.failed || 0,
+                durationMs,
+                dryRunActionsCount: session.dryRunActionsCount || 0
+            };
+
+            if (config.internalIdDuplicates) {
+                summaryPayload.groupsFound = session.groupsFound || 0;
+                summaryPayload.autoMerged = session.autoMerged || 0;
+                summaryPayload.stagedForReview = session.stagedForReview || 0;
+                summaryPayload.resultsReassigned = session.reassigned || 0;
+                summaryPayload.duplicateResultsDeleted = session.duplicatesDeleted || 0;
+                summaryPayload.liftersDeleted = session.profilesDeleted || 0;
+            } else if (config.mode === 'reimport' || config.mode === 'gaps') {
+                summaryPayload.meetIds = config.meetIds || (config.startId ? [config.startId] : []);
+                summaryPayload.resultsScraped = session.resultsScraped || 0;
+                summaryPayload.inserted = session.inserted || 0;
+                summaryPayload.updated = session.updated || 0;
+                summaryPayload.errors = (session.errors || []).length;
+                summaryPayload.stagedForReview = session.stagedForReview || 0;
+            } else {
+                summaryPayload.resultsReassigned = session.reassigned || 0;
+                summaryPayload.duplicateResultsDeleted = session.duplicatesDeleted || 0;
+                summaryPayload.liftersDeleted = session.profilesDeleted || 0;
+                summaryPayload.stagedForReview = session.stagedForReview || 0;
+            }
+
+            console.log(`__USAW_SCRAPER_SUMMARY_JSON__:${JSON.stringify(summaryPayload)}`);
             console.log(''); // Ensure final newline for visual separation
 
         } catch (error) {

@@ -43,6 +43,7 @@ class UnifiedConfiguration {
 
         this.excludeZeroTotal = options.excludeZeroTotal || false; // Exclude Total=0 even in force mode
         this.membershipDuplicates = options.membershipDuplicates || false; // Target athletes with duplicate membership numbers
+        this.internalIdDuplicates = options.internalIdDuplicates || false; // Target usaw_lifters rows with duplicate internal_id
 
         // Gap Scraper specific
         this.maxGaps = options.maxGaps || 5;
@@ -74,6 +75,13 @@ class UnifiedSession {
         this.reassigned = 0;
         this.duplicatesDeleted = 0;
         this.profilesDeleted = 0;
+        this.groupsFound = 0;
+        this.autoMerged = 0;
+        this.stagedForReview = 0;
+        this.dryRunActionsCount = 0;
+        this.resultsScraped = 0;
+        this.inserted = 0;
+        this.updated = 0;
         this.decontaminationActions = [];
         this.startTime = Date.now();
         this.errors = [];

@@ -2,6 +2,14 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Added] - 2026-12-02 (Eastern Standard Time)
+
+- **Internal Identifier Duplicate Consolidation (`--internal-id-duplicates`), Admin Review Queue Staging, & Structured Summary Marker (`scripts/unified-scraper.js`, `scripts/unified-scraper/lib/shared-config.js`, `scripts/unified-scraper/lib/engines/wso-backfill-engine.js`)**:
+  - Added `--internal-id-duplicates` mode to `scripts/unified-scraper.js --mode wso` with paginated `public.usaw_lifters` scanning (`PAGE_SIZE = 1000`), optional `--athlete-name` / `--max-results` scoping, and full `--dry-run` preview support.
+  - Auto-merges whitespace/case/exact-name duplicate `usaw_lifters` rows sharing an `internal_id` with non-conflicting `membership_number` onto the canonical `lifter_id`, normalizing `usaw_meet_results.lifter_name` to the clean canonical name, migrating `public.athlete_aliases` (deduplicating collisions), deleting unique-constraint duplicate results, and deleting empty obsolete `usaw_lifters` rows.
+  - Routes divergent-name and conflicting-`membership_number` `internal_id` collisions to `public.admin_review_queue` (`category = 'name_change_merge'` with `display_former_name: true`, or `'duplicate_profile'` with `display_former_name: false` when `membership_number` conflicts; `primary_entity_id` = obsolete `lifter_id`, `candidate_entity_id` = canonical `lifter_id`, deduplicated against existing `PENDING` rows).
+  - Emits `__USAW_SCRAPER_SUMMARY_JSON__:<single-line JSON>` at Command-Line Interface (CLI) session completion alongside existing human-readable summary lines for frontend Admin User Interface (UI) parsing.
+
 ## [Fixed] - 2026-12-02 (Eastern Standard Time)
 
 - **Whitespace-Normalized Lifter Matching & Guarded Duplicate `internal_id` Consolidation (`scripts/unified-scraper/lib/engines/wso-backfill-engine.js`, `scripts/production/database-importer.js`, `scripts/production/database-importer-custom.js`)**:
