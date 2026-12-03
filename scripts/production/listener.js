@@ -204,13 +204,13 @@ async function handleMeetRefreshPayload(body) {
 
 // HTTP Webhook Endpoint (Phase 3.2 compatibility + Meet Refresh extension)
 app.post('/refresh-athlete', async (req, res) => {
-    const { usaw_id, iwf_id, owlcms_id, federation, meet_id, meet_ids, is_db_meet_id, secret } = req.body;
+    const { usaw_id, usaw_lifter_id, iwf_id, owlcms_id, federation, meet_id, meet_ids, is_db_meet_id, secret } = req.body;
 
     if (secret !== WEBHOOK_SECRET) {
         return res.status(401).json({ error: 'Unauthorized' });
     }
 
-    const hasAthleteIds = Boolean(usaw_id || iwf_id || owlcms_id);
+    const hasAthleteIds = Boolean(usaw_id || usaw_lifter_id || iwf_id || owlcms_id);
     const hasMeetIds = Boolean(federation && (meet_id !== undefined || (Array.isArray(meet_ids) && meet_ids.length > 0)));
 
     if (!hasAthleteIds && !hasMeetIds) {
@@ -220,12 +220,14 @@ app.post('/refresh-athlete', async (req, res) => {
     const responsePayload = { success: true };
 
     if (hasAthleteIds) {
-        console.log(`[HTTP] Received athlete refresh request - USAW: ${usaw_id}, IWF: ${iwf_id}, OWLCMS: ${owlcms_id}`);
-        const result = await generateAthlete({ usaw_id, iwf_id, owlcms_id });
+        console.log(`[HTTP] Received athlete refresh request - USAW: ${usaw_id || 'null'}, USAW Lifter ID: ${usaw_lifter_id || 'null'}, IWF: ${iwf_id || 'null'}, OWLCMS: ${owlcms_id || 'null'}`);
+        const result = await generateAthlete({ usaw_id, usaw_lifter_id, iwf_id, owlcms_id });
         if (!result.success) {
             return res.status(500).json({ success: false, error: result.error });
         }
-        responsePayload.shards_written = result.shards_written;
+        responsePayload.deleted = Boolean(result.deleted);
+        responsePayload.shards_written = result.shards_written || 0;
+        responsePayload.shards_deleted = result.shards_deleted || 0;
     }
 
     if (hasMeetIds) {

@@ -12,6 +12,10 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Fixed] - 2026-12-02 (Eastern Standard Time)
 
+- **Orphaned USA Weightlifting (USAW) Athlete Shard Garbage Collection & On-Demand Purge (`scripts/production/assembler.js`, `scripts/production/listener.js`)**:
+  - Updated `generateAthlete()` in `scripts/production/assembler.js` to read `linked_usaw_id` from `/internal/{shard}/{lifter_id}.json.gz` before deleting or overwriting it, and added `reconcileOrphanedUsawMembershipShard()` so whenever a `usaw_lifters` row is deleted or its `membership_number` is changed/cleared, the old `/usaw/{shard}/{membership_number}.json.gz` shard is either rebuilt from a surviving `usaw_lifters` row owning that `membership_number` or purged so port `8888` returns `404`.
+  - Extended `POST /refresh-athlete` on port `8889` (`scripts/production/listener.js`) to accept `usaw_lifter_id` alongside `usaw_id`, `iwf_id`, and `owlcms_id` and return `{ success, deleted, shards_written, shards_deleted }`.
+
 - **Whitespace-Normalized Lifter Matching & Guarded Duplicate `internal_id` Consolidation (`scripts/unified-scraper/lib/engines/wso-backfill-engine.js`, `scripts/production/database-importer.js`, `scripts/production/database-importer-custom.js`)**:
   - Updated `findOrCreateLifter()` in both USA Weightlifting (USAW) importers (`database-importer.js`, `database-importer-custom.js`) to collapse repeated spaces via `.replace(/\s+/g, ' ').trim()`, query both single-spaced and legacy double-spaced variants case-insensitively (`ilike`), and compare names using whitespace-collapsed case-insensitive equality when matching by `internal_id`, preventing new `"First  Last"` vs `"First Last"` duplicate `usaw_lifters` rows.
   - Updated `hasDuplicateNames()` and `findLiftersWithSameName()` in `WsoBackfillEngine` to normalize whitespace across single-spaced and double-spaced variants and deduplicated repeated Tier 2 scrapes of the same `internal_id`.

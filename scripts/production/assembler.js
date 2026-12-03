@@ -486,7 +486,7 @@ function getYearlySnapshots(results, gender, source, birthYear) {
  * Finalized logic to solve the 'relation not found' issue.
  */
 async function generateAthlete(params, externalClient = null) {
-    const { usaw_id, usaw_lifter_id, iwf_id, owlcms_id } = typeof params === 'object' ? params : { usaw_id: params };
+    const { usaw_id, usaw_lifter_id, iwf_id, owlcms_id, _skipOrphanReconcile } = typeof params === 'object' ? params : { usaw_id: params };
 
     const client = externalClient || new Client(clientConfig);
     if (!externalClient) await client.connect();
@@ -860,18 +860,78 @@ async function generateAthlete(params, externalClient = null) {
             return 0;
         };
 
+        const readExistingInternalShardMembership = (lifterId) => {
+            if (lifterId === null || lifterId === undefined || lifterId === '') return null;
+            const idStr = lifterId.toString().trim();
+            if (!idStr) return null;
+            const shard = idStr.slice(-2).padStart(2, '0');
+            const file = path.join(OUTPUT_DIR, 'internal', shard, `${idStr}.json.gz`);
+            try {
+                if (!fs.existsSync(file)) return null;
+                const parsed = JSON.parse(zlib.gunzipSync(fs.readFileSync(file)).toString('utf8'));
+                const mem = parsed?.linked_usaw_id;
+                return (mem !== null && mem !== undefined && String(mem).trim() !== '') ? String(mem).trim() : null;
+            } catch (readErr) {
+                console.warn(`[ASSEMBLER] Could not inspect prior internal shard ${file}: ${readErr.message}`);
+                return null;
+            }
+        };
+
+        const reconcileOrphanedUsawMembershipShard = async (membershipNum) => {
+            if (_skipOrphanReconcile || !membershipNum) return { deleted: 0, rebuilt: 0 };
+            const memStr = String(membershipNum).trim();
+            if (!memStr) return { deleted: 0, rebuilt: 0 };
+            try {
+                const survivorLookup = await client.query(
+                    `SELECT lifter_id FROM public.usaw_lifters WHERE membership_number::text = $1 LIMIT 1`,
+                    [memStr]
+                );
+                if (survivorLookup.rows.length > 0) {
+                    const survivorId = survivorLookup.rows[0].lifter_id;
+                    const rebuildRes = await generateAthlete({ usaw_lifter_id: survivorId, _skipOrphanReconcile: true }, client);
+                    console.log(`[ASSEMBLER] ♻️ Rebuilt /usaw/ shard for membership_number=${memStr} from surviving usaw_lifters.lifter_id=${survivorId}`);
+                    return { deleted: 0, rebuilt: rebuildRes?.shards_written || 0 };
+                }
+                const deletedCount = deleteShardFile('usaw', memStr);
+                if (deletedCount > 0) {
+                    console.log(`[ASSEMBLER] 🗑️ Purged orphaned /usaw/ shard for membership_number=${memStr} (no surviving usaw_lifters row)`);
+                }
+                return { deleted: deletedCount, rebuilt: 0 };
+            } catch (reconcileErr) {
+                console.warn(`[ASSEMBLER] Could not reconcile membership_number=${memStr}: ${reconcileErr.message}`);
+                return { deleted: 0, rebuilt: 0 };
+            }
+        };
+
+        // Capture any prior membership_number stored in /internal/{shard}/{lifter_id}.json.gz BEFORE deleting/overwriting it
+        const priorInternalLifterId = usaw_lifter_id || resolvedUsawId || null;
+        const priorMembershipNumber = priorInternalLifterId ? readExistingInternalShardMembership(priorInternalLifterId) : null;
+
         const hasLiveProfile = Boolean(row.usaw_internal_id || row.prime_iwf_db_id || row.prime_owlcms_id);
         if (!hasLiveProfile) {
             let shardsDeleted = 0;
+            let shardsRebuilt = 0;
             if (usaw_lifter_id) shardsDeleted += deleteShardFile('internal', usaw_lifter_id);
             if (iwf_id) shardsDeleted += deleteShardFile('iwf', iwf_id);
             if (owlcms_id) shardsDeleted += deleteShardFile('owlcms', owlcms_id);
+
+            const membershipCandidates = new Set();
+            if (priorMembershipNumber) membershipCandidates.add(priorMembershipNumber);
+            if (usaw_id && String(usaw_id).trim() !== '' && String(usaw_id).trim() !== String(usaw_lifter_id || '').trim()) {
+                membershipCandidates.add(String(usaw_id).trim());
+            }
+            for (const memCandidate of membershipCandidates) {
+                const rec = await reconcileOrphanedUsawMembershipShard(memCandidate);
+                shardsDeleted += rec.deleted;
+                shardsRebuilt += rec.rebuilt;
+            }
+
             return {
                 success: true,
-                shards_written: 0,
+                shards_written: shardsRebuilt,
                 shards_deleted: shardsDeleted,
                 deleted: true,
-                message: 'Lifter not found; stale shard removed if present'
+                message: 'Lifter not found; stale shard(s) reconciled'
             };
         }
         const usawRes = row.usaw_results || [];
@@ -996,12 +1056,24 @@ async function generateAthlete(params, externalClient = null) {
         if (shardIds.internal_ids) shardIds.internal_ids.forEach(id => writeFile('internal', id));
         if (shardIds.owlcms_ids) shardIds.owlcms_ids.forEach(id => writeFile('owlcms', id));
 
-        return { 
-            success: true, 
-            shards_written: (shardIds.usaw_ids?.length || 0) + 
-                            (shardIds.iwf_ids?.length || 0) + 
+        // If this lifter's membership_number was cleared or changed since the last compile, reconcile the old /usaw/ shard
+        let shardsDeleted = 0;
+        let shardsRebuilt = 0;
+        const currentUsawIds = new Set((shardIds.usaw_ids || []).map(id => String(id).trim()));
+        if (priorMembershipNumber && !currentUsawIds.has(priorMembershipNumber)) {
+            const rec = await reconcileOrphanedUsawMembershipShard(priorMembershipNumber);
+            shardsDeleted += rec.deleted;
+            shardsRebuilt += rec.rebuilt;
+        }
+
+        return {
+            success: true,
+            shards_written: (shardIds.usaw_ids?.length || 0) +
+                            (shardIds.iwf_ids?.length || 0) +
                             (shardIds.internal_ids?.length || 0) +
-                            (shardIds.owlcms_ids?.length || 0)
+                            (shardIds.owlcms_ids?.length || 0) +
+                            shardsRebuilt,
+            shards_deleted: shardsDeleted
         };
 
     } catch (err) {
