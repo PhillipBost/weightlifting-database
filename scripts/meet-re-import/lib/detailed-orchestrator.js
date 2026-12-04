@@ -40,6 +40,7 @@ class DetailedReImportOrchestrator {
             resultsScraped: 0,
             resultsInserted: 0,
             resultsUpdated: 0,
+            dryRunWouldImport: 0,
             startTime: new Date(),
             athleteDetails: []
         };
@@ -62,17 +63,31 @@ class DetailedReImportOrchestrator {
             result.resultsScraped = scrapedData.athleteCount || 0;
             this.logger.logScrapeComplete(meetId, scrapedData.athleteCount);
 
-            // Step 3: Import only missing athletes with detailed tracking
+            // Step 3: Import only missing athletes with detailed tracking (or preview in dry-run)
             this.logger.logImportStart(meetId);
             const importResult = await this.smartImporter.importMissingAthletes(
                 tempFile,
                 meetId,
                 meetDetails.name,
                 this.options.athleteNames, // Correctly pass athleteNames array as 4th arg
-                this.options.force        // Pass force as 5th arg
+                this.options.force,        // Pass force as 5th arg
+                Boolean(this.options.dryRun) // Pass dryRun as 6th arg
             );
 
             result.athleteDetails = importResult.errors || [];
+
+            if (this.options.dryRun) {
+                result.resultsAfter = result.resultsBefore;
+                result.resultsAdded = 0;
+                result.resultsInserted = 0;
+                result.resultsUpdated = 0;
+                result.dryRunWouldImport = importResult.wouldImport || 0;
+                result.success = true;
+                await this._cleanupTempFile(tempFile);
+                result.endTime = new Date();
+                result.duration = result.endTime - result.startTime;
+                return result;
+            }
 
             // Step 4: Verify results
             this.logger.logVerificationStart(meetId);

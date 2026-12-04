@@ -37,15 +37,23 @@ class ReImportEngine {
 
         this.logger.info(`Found ${incompleteMeets.length} incomplete meets`);
 
-        if (this.config.dryRun || this.config.analyzeOnly) {
+        if (this.config.analyzeOnly) {
             incompleteMeets.forEach(meet => {
                 session.dryRunActionsCount = (session.dryRunActionsCount || 0) + 1;
-                if (meet.completenessResult && typeof meet.completenessResult.sport80ResultCount === 'number') {
-                    session.resultsScraped = (session.resultsScraped || 0) + meet.completenessResult.sport80ResultCount;
+                const cr = meet.completenessResult || {};
+                if (typeof cr.sport80ResultCount === 'number') {
+                    session.resultsScraped = (session.resultsScraped || 0) + cr.sport80ResultCount;
                 }
-                this.logger.info(`  [${this.config.analyzeOnly ? 'ANALYZE' : 'DRY RUN'}] Meet ${meet.id}: ${meet.name}`);
+                const counts = (typeof cr.databaseResultCount === 'number' && typeof cr.sport80ResultCount === 'number')
+                    ? ` (DB: ${cr.databaseResultCount}, Sport80: ${cr.sport80ResultCount}, missing: ${cr.discrepancy})`
+                    : '';
+                this.logger.info(`  [ANALYZE] Meet ${meet.id}: ${meet.name}${counts}`);
             });
             return;
+        }
+
+        if (this.config.dryRun) {
+            this.logger.info('🧪 DRY RUN enabled: Scraping and diffing against public.usaw_meet_results without writing to the database...');
         }
 
         // Process batches
@@ -66,6 +74,9 @@ class ReImportEngine {
                 session.resultsScraped = (session.resultsScraped || 0) + (r.resultsScraped || 0);
                 session.inserted = (session.inserted || 0) + (r.resultsInserted || 0);
                 session.updated = (session.updated || 0) + (r.resultsUpdated || 0);
+                if (this.config.dryRun) {
+                    session.dryRunActionsCount = (session.dryRunActionsCount || 0) + (r.dryRunWouldImport || 0);
+                }
                 if (r.error) {
                     session.errors.push({ meetId: r.meetId, error: r.error });
                 }
@@ -82,6 +93,12 @@ class ReImportEngine {
 
         // BACKFILL: After re-importing meets, run WSO backfill to populate metadata for newly added/updated results
         // This ensures the user's requirement of "filling gaps" is met immediately
+        if (this.config.dryRun) {
+            const previewMeetIds = incompleteMeets.map(m => m.id);
+            this.logger.info(`[DRY RUN] Would run WsoBackfillEngine metadata backfill for meet_id(s): ${previewMeetIds.join(', ')}`);
+            return;
+        }
+
         if (session.completed > 0) {
             this.logger.info('Starting WSO Backfill for re-imported meets...');
             const { WsoBackfillEngine } = require('./wso-backfill-engine');

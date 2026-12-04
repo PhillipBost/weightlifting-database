@@ -4,9 +4,10 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Fixed] - 2026-12-04 (Eastern Standard Time)
 
-- **USA Weightlifting (USAW) Meet Re-Import Structured Summary Counters (`scripts/meet-re-import/lib/detailed-orchestrator.js`, `scripts/unified-scraper/lib/engines/reimport-engine.js`)**:
+- **USA Weightlifting (USAW) Meet Re-Import Structured Summary Counters & Expanded `--dry-run` Preview (`scripts/meet-re-import/lib/smart-importer.js`, `scripts/meet-re-import/lib/detailed-orchestrator.js`, `scripts/unified-scraper/lib/engines/reimport-engine.js`)**:
   - Tracked `resultsScraped`, `resultsInserted` (net database row increase), and `resultsUpdated` (re-processed existing rows under `--force`) in `DetailedReImportOrchestrator.reImportMeet()`.
   - Populated `session.resultsScraped`, `session.inserted`, `session.updated`, `session.errors`, and `--dry-run` `session.dryRunActionsCount` in `ReImportEngine.run()` so `__USAW_SCRAPER_SUMMARY_JSON__` emits accurate JavaScript Object Notation (JSON) counts for frontend admin panel consumers.
+  - Added read-only `--dry-run` diff preview support in `SmartImporter.importMissingAthletes()` and `ReImportEngine.run()` so `--mode=reimport --dry-run` prints each missing or forced athlete row (division, bodyweight, snatch, clean and jerk, total, club) plus downstream Weightlifting State Organization (WSO) backfill and shard-queue actions without writing to the database.
 
 ## [Fixed] - 2026-12-03 (Eastern Standard Time)
 

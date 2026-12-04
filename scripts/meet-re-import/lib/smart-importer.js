@@ -24,8 +24,9 @@ class SmartImporter {
      * @param {string} meetName - Meet name
      * @param {string} athleteName - Optional athlete name to filter for
      * @param {boolean} force - If true, re-import matching athletes even if they exist
+     * @param {boolean} dryRun - If true, log exact rows that would be imported without writing to the database
      */
-    async importMissingAthletes(csvFile, meetId, meetName, athleteNames = [], force = false) {
+    async importMissingAthletes(csvFile, meetId, meetName, athleteNames = [], force = false, dryRun = false) {
         try {
             // Step 1: Get existing results in database for this meet
             this.logger.info('🔍 Checking existing results in database...');
@@ -80,7 +81,34 @@ class SmartImporter {
                 return {
                     processed: 0,
                     imported: 0,
+                    wouldImport: 0,
                     skipped: scrapedAthletes.length,
+                    errors: []
+                };
+            }
+
+            if (dryRun) {
+                const actionVerb = force ? 're-process (FORCE)' : 'insert';
+                this.logger.info(`🧪 [DRY RUN] Preview for Meet ${meetId} (${meetName}):`);
+                this.logger.info(`   Scraped from Sport80: ${scrapedAthletes.length}`);
+                this.logger.info(`   Already in public.usaw_meet_results: ${existingResults.length}`);
+                this.logger.info(`   Would ${actionVerb}: ${missingAthletes.length} result(s):`);
+                missingAthletes.forEach((athlete, index) => {
+                    const div = [athlete.ageCategory, athlete.weightClass].filter(Boolean).join(' ') || 'N/A';
+                    const club = athlete.club || '-';
+                    const bw = athlete.bodyweight !== undefined && athlete.bodyweight !== '' ? athlete.bodyweight : '-';
+                    const sn = athlete.bestSnatch !== undefined && athlete.bestSnatch !== '' ? athlete.bestSnatch : '-';
+                    const cj = athlete.bestCJ !== undefined && athlete.bestCJ !== '' ? athlete.bestCJ : '-';
+                    const tot = athlete.total !== undefined && athlete.total !== '' ? athlete.total : '-';
+                    console.log(`   ${index + 1}. [DRY RUN] ${athlete.name} | ${div} | BW: ${bw} | Snatch: ${sn} | C&J: ${cj} | Total: ${tot} | Club: ${club}`);
+                });
+                this.logger.info(`   [DRY RUN] Would resolve/create public.usaw_lifters rows, write ${missingAthletes.length} row(s) to public.usaw_meet_results, and trigger automatic public.meet_shard_queue + public.athlete_shard_queue refreshes.`);
+                this.logger.info(`   [DRY RUN] Zero database mutations performed.`);
+                return {
+                    processed: missingAthletes.length,
+                    imported: 0,
+                    wouldImport: missingAthletes.length,
+                    skipped: Math.max(0, scrapedAthletes.length - missingAthletes.length),
                     errors: []
                 };
             }
