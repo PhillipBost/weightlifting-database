@@ -37,6 +37,9 @@ class DetailedReImportOrchestrator {
             resultsBefore: 0,
             resultsAfter: 0,
             resultsAdded: 0,
+            resultsScraped: 0,
+            resultsInserted: 0,
+            resultsUpdated: 0,
             startTime: new Date(),
             athleteDetails: []
         };
@@ -56,6 +59,7 @@ class DetailedReImportOrchestrator {
 
             // Step 2: Analyze scraped data
             const scrapedData = await this._analyzeScrapedData(tempFile);
+            result.resultsScraped = scrapedData.athleteCount || 0;
             this.logger.logScrapeComplete(meetId, scrapedData.athleteCount);
 
             // Step 3: Import only missing athletes with detailed tracking
@@ -73,7 +77,10 @@ class DetailedReImportOrchestrator {
             // Step 4: Verify results
             this.logger.logVerificationStart(meetId);
             result.resultsAfter = await this._getDatabaseResultCount(meetId);
-            result.resultsAdded = result.resultsAfter - result.resultsBefore;
+            const netInserted = Math.max(0, result.resultsAfter - result.resultsBefore);
+            result.resultsAdded = netInserted;
+            result.resultsInserted = netInserted;
+            result.resultsUpdated = Math.max(0, (importResult.imported || 0) - netInserted);
 
             // Step 4b: Check for phantom records (Extra records in DB that are not in scraped data)
             if (result.resultsAfter > scrapedData.athleteCount) {

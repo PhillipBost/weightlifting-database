@@ -2,6 +2,12 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2026-12-04 (Eastern Standard Time)
+
+- **USA Weightlifting (USAW) Meet Re-Import Structured Summary Counters (`scripts/meet-re-import/lib/detailed-orchestrator.js`, `scripts/unified-scraper/lib/engines/reimport-engine.js`)**:
+  - Tracked `resultsScraped`, `resultsInserted` (net database row increase), and `resultsUpdated` (re-processed existing rows under `--force`) in `DetailedReImportOrchestrator.reImportMeet()`.
+  - Populated `session.resultsScraped`, `session.inserted`, `session.updated`, `session.errors`, and `--dry-run` `session.dryRunActionsCount` in `ReImportEngine.run()` so `__USAW_SCRAPER_SUMMARY_JSON__` emits accurate JavaScript Object Notation (JSON) counts for frontend admin panel consumers.
+
 ## [Fixed] - 2026-12-03 (Eastern Standard Time)
 
 - **Cross-`internal_id` USA Weightlifting (USAW) Membership Collision Hardening, Paginated Duplicate Scanning, & Review Queue Classification (`scripts/production/execute-approved-homonym-splits.js`, `scripts/production/populate-admin-review-queue.js`, `scripts/production/athlete-csv-uploader.js`, `scripts/production/database-importer-custom.js`, `scripts/unified-scraper/lib/engines/wso-backfill-engine.js`, `scripts/production/scan-usaw-name-changes.js`, `tests/execute-approved-homonym-splits.test.js`)**:

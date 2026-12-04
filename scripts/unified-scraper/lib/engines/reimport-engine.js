@@ -39,6 +39,10 @@ class ReImportEngine {
 
         if (this.config.dryRun || this.config.analyzeOnly) {
             incompleteMeets.forEach(meet => {
+                session.dryRunActionsCount = (session.dryRunActionsCount || 0) + 1;
+                if (meet.completenessResult && typeof meet.completenessResult.sport80ResultCount === 'number') {
+                    session.resultsScraped = (session.resultsScraped || 0) + meet.completenessResult.sport80ResultCount;
+                }
                 this.logger.info(`  [${this.config.analyzeOnly ? 'ANALYZE' : 'DRY RUN'}] Meet ${meet.id}: ${meet.name}`);
             });
             return;
@@ -59,6 +63,15 @@ class ReImportEngine {
 
             batchResult.meetResults.forEach(r => {
                 session.results.push(r);
+                session.resultsScraped = (session.resultsScraped || 0) + (r.resultsScraped || 0);
+                session.inserted = (session.inserted || 0) + (r.resultsInserted || 0);
+                session.updated = (session.updated || 0) + (r.resultsUpdated || 0);
+                if (r.error) {
+                    session.errors.push({ meetId: r.meetId, error: r.error });
+                }
+                if (Array.isArray(r.athleteDetails) && r.athleteDetails.length > 0) {
+                    r.athleteDetails.forEach(err => session.errors.push({ meetId: r.meetId, ...err }));
+                }
                 if (r.success) session.completed++; else session.failed++;
             });
 
