@@ -1,9 +1,13 @@
 const {
     executeSplit,
     resolveTriagedCardTarget,
+    resolveSplitPersonLifterId,
     isUniquePerformanceCollision,
     comparePerformanceRows
 } = require('../scripts/production/execute-approved-homonym-splits');
+const {
+    buildMemberCollisionReviewRecord
+} = require('../scripts/production/scan-usaw-name-changes');
 
 function buildJeremyWilliamsQueueItem() {
     return {
@@ -543,5 +547,170 @@ describe('execute-approved-homonym-splits lifter_id-first manual triage (PARTIAL
         expect(calls.meetShardUpserts).toHaveLength(1);
         expect(calls.queueUpdates).toHaveLength(1);
         expect(calls.queueUpdates[0].payload.status).toBe('RESOLVED');
+    });
+});
+
+describe('homonym split identity protection and collision classification regressions', () => {
+    let logSpy;
+    let warnSpy;
+
+    beforeEach(() => {
+        logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+        warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+        logSpy.mockRestore();
+        warnSpy.mockRestore();
+    });
+
+    function createUsawLiftersMock(rows) {
+        const lifterUpdates = [];
+        const db = {
+            from(table) {
+                if (table !== 'usaw_lifters') {
+                    throw new Error(`Unexpected table: ${table}`);
+                }
+                return {
+                    select() {
+                        const eqFilters = {};
+                        const neqFilters = {};
+                        const chain = {
+                            eq(col, val) {
+                                eqFilters[col] = val;
+                                return chain;
+                            },
+                            neq(col, val) {
+                                neqFilters[col] = val;
+                                return chain;
+                            },
+                            order() {
+                                return chain;
+                            },
+                            limit() {
+                                return chain;
+                            },
+                            async maybeSingle() {
+                                const matched = rows.filter(r =>
+                                    Object.entries(eqFilters).every(([k, v]) => String(r[k]) === String(v)) &&
+                                    Object.entries(neqFilters).every(([k, v]) => String(r[k]) !== String(v))
+                                );
+                                return { data: matched[0] || null, error: null };
+                            },
+                            then(resolve, reject) {
+                                const matched = rows.filter(r =>
+                                    Object.entries(eqFilters).every(([k, v]) => String(r[k]) === String(v)) &&
+                                    Object.entries(neqFilters).every(([k, v]) => String(r[k]) !== String(v))
+                                );
+                                Promise.resolve({ data: matched, error: null }).then(resolve, reject);
+                            }
+                        };
+                        return chain;
+                    },
+                    update(payload) {
+                        return {
+                            async eq(col, val) {
+                                lifterUpdates.push({ payload, col, val });
+                                return { error: null };
+                            }
+                        };
+                    }
+                };
+            }
+        };
+        return { db, lifterUpdates };
+    }
+
+    test('resolves Person 1 by internal_id/membership_number instead of binding to mismatched collapsedLifterId (Matthew Miller regression)', async () => {
+        const { db } = createUsawLiftersMock([
+            { lifter_id: 18244, athlete_name: 'Matthew Miller', membership_number: '178538', internal_id: 18393 },
+            { lifter_id: 59695, athlete_name: 'Matthew Miller', membership_number: '999999', internal_id: 61973 }
+        ]);
+
+        const resolved = await resolveSplitPersonLifterId(db, {
+            person: { internal_id: 18393, membershipNumber: '178538' },
+            splitIndex: 0,
+            originalAthleteName: 'Matthew Miller',
+            collapsedLifterId: 59695,
+            donorLifterId: 59695
+        });
+
+        expect(resolved.targetId).toBe(18244);
+        expect(resolved.resolvedBy).toBe('internal_id');
+    });
+
+    test('refuses to bind Person 1 to collapsedLifterId when internal_id or membership_number conflicts', async () => {
+        const { db } = createUsawLiftersMock([
+            { lifter_id: 59695, athlete_name: 'Matthew Miller', membership_number: '999999', internal_id: 61973 }
+        ]);
+
+        const resolved = await resolveSplitPersonLifterId(db, {
+            person: { internal_id: 18393, membershipNumber: '178538' },
+            splitIndex: 0,
+            originalAthleteName: 'Matthew Miller',
+            collapsedLifterId: 59695,
+            donorLifterId: 59695
+        });
+
+        expect(resolved.targetId).toBeNull();
+    });
+
+    test('flags distinct Sport80 internal_id collisions inside duplicate_profile with lowered confidence and demographic metadata', () => {
+        const stats = new Map([
+            [18244, {
+                minDate: '2013-01-06',
+                maxDate: '2014-02-15',
+                startYear: 2013,
+                endYear: 2014,
+                count: 2,
+                birthYears: new Set([2003]),
+                genders: new Set(['M']),
+                wsos: new Set(['Pacific Northwest']),
+                clubs: new Set()
+            }],
+            [59695, {
+                minDate: '2024-03-09',
+                maxDate: '2025-01-18',
+                startYear: 2024,
+                endYear: 2025,
+                count: 3,
+                birthYears: new Set([2004]),
+                genders: new Set(['M']),
+                wsos: new Set(['Florida']),
+                clubs: new Set(['Team Florida Gainesville'])
+            }]
+        ]);
+
+        const record = buildMemberCollisionReviewRecord(
+            178538,
+            [
+                { lifter_id: 18244, athlete_name: 'Matthew Miller', membership_number: 178538, internal_id: 18393 },
+                { lifter_id: 59695, athlete_name: 'Matthew Miller', membership_number: 178538, internal_id: 61973 }
+            ],
+            stats
+        );
+
+        expect(record.category).toBe('duplicate_profile');
+        expect(record.confidence_score).toBe(30);
+        expect(record.title).toContain('Distinct Sport80 IDs');
+        expect(record.evidence.distinct_internal_id_collision).toBe(true);
+        expect(record.evidence.issue_type).toBe('membership_number_collision');
+        expect(record.evidence.collision_warning).toMatch(/18393, 61973/);
+        expect(record.evidence.demographic_comparison.birth_year_conflict).toBe(true);
+        expect(record.evidence.demographic_comparison.wso_conflict).toBe(true);
+
+        // Same internal_id duplicate stays high-confidence duplicate_profile
+        const sameInternalRecord = buildMemberCollisionReviewRecord(
+            178538,
+            [
+                { lifter_id: 18244, athlete_name: 'Matthew Miller', membership_number: 178538, internal_id: 18393 },
+                { lifter_id: 59695, athlete_name: 'Matthew  Miller', membership_number: 178538, internal_id: 18393 }
+            ],
+            stats
+        );
+        expect(sameInternalRecord.category).toBe('duplicate_profile');
+        expect(sameInternalRecord.confidence_score).toBe(95);
+        expect(sameInternalRecord.evidence.distinct_internal_id_collision).toBe(false);
+        expect(sameInternalRecord.evidence.issue_type).toBe('duplicate_profile');
     });
 });

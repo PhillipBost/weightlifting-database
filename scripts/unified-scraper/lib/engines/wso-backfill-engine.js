@@ -427,15 +427,34 @@ class WsoBackfillEngine {
             if (this.config.membershipDuplicates) {
                 this.logger.info('🎯 Membership Duplicates Mode: Identifying usaw_lifters rows with colliding membership_number values...');
 
-                const { data: lifterData, error: lifterError } = await this.supabase
-                    .from('usaw_lifters')
-                    .select('lifter_id, membership_number')
-                    .not('membership_number', 'is', null)
-                    .filter('membership_number', 'gt', 0);
+                // Paginate all non-null membership_number rows to avoid the 1,000-row PostgREST cap
+                const lifterData = [];
+                const PAGE_SIZE = 1000;
+                let offset = 0;
+                let lifterError = null;
+                while (true) {
+                    const { data, error } = await this.supabase
+                        .from('usaw_lifters')
+                        .select('lifter_id, membership_number')
+                        .not('membership_number', 'is', null)
+                        .filter('membership_number', 'gt', 0)
+                        .order('lifter_id', { ascending: true })
+                        .range(offset, offset + PAGE_SIZE - 1);
+
+                    if (error) {
+                        lifterError = error;
+                        break;
+                    }
+                    if (!data || data.length === 0) break;
+                    lifterData.push(...data);
+                    if (data.length < PAGE_SIZE) break;
+                    offset += PAGE_SIZE;
+                }
 
                 if (lifterError) {
                     this.logger.error(`Failed to query usaw_lifters for membership_number collisions: ${lifterError.message}`);
                 } else {
+                    this.logger.info(`  📊 Scanned ${lifterData.length} usaw_lifters row(s) with positive membership_number.`);
                     const membershipGroups = {};
                     lifterData.forEach(l => {
                         const mn = l.membership_number;

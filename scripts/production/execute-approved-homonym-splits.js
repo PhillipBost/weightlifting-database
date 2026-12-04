@@ -353,6 +353,167 @@ async function applyResultReassignment(db, move, { dryRun }) {
 }
 
 /**
+ * Normalize whitespace and casing for safe athlete_name comparisons
+ */
+function normalizeAthleteName(name) {
+    return String(name || '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/**
+ * Fetch a single public.usaw_lifters row by lifter_id (returns null if mock omits select)
+ */
+async function fetchUsawLifterById(db, lifterId) {
+    if (!lifterId || typeof lifterId !== 'number') return null;
+    const tableApi = db.from('usaw_lifters');
+    if (!tableApi || typeof tableApi.select !== 'function') return null;
+    const { data, error } = await tableApi
+        .select('lifter_id, athlete_name, membership_number, internal_id')
+        .eq('lifter_id', lifterId)
+        .maybeSingle();
+    if (error) {
+        throw new Error(`Failed to fetch usaw_lifters.lifter_id=${lifterId}: ${error.message}`);
+    }
+    return data || null;
+}
+
+/**
+ * Check whether another usaw_lifters row with a distinct non-null internal_id already owns memNum
+ */
+async function findCrossInternalIdMembershipCollision(db, memNum, excludeLifterId, expectedInternalId = null) {
+    if (!memNum) return null;
+    const tableApi = db.from('usaw_lifters');
+    if (!tableApi || typeof tableApi.select !== 'function') return null;
+
+    let query = tableApi
+        .select('lifter_id, athlete_name, membership_number, internal_id')
+        .eq('membership_number', memNum);
+
+    if (excludeLifterId != null && typeof excludeLifterId === 'number') {
+        query = query.neq('lifter_id', excludeLifterId);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+        throw new Error(`Failed to check membership_number=${memNum} collisions in usaw_lifters: ${error.message}`);
+    }
+
+    const rows = data || [];
+    for (const row of rows) {
+        const rowInt = row.internal_id != null ? Number(row.internal_id) : null;
+        const expInt = expectedInternalId != null ? Number(expectedInternalId) : null;
+        if (rowInt != null && expInt != null && rowInt === expInt) {
+            continue;
+        }
+        return row;
+    }
+    return null;
+}
+
+/**
+ * Resolve an existing usaw_lifters row for a split person using strict identity precedence:
+ *   1. Explicit person.lifter_id
+ *   2. Exact person.internal_id
+ *   3. Exact membership_number (matching athlete_name and never conflicting on internal_id)
+ *   4. For Person 1 only, fallback to collapsedLifterId / donorLifterId ONLY when compatible
+ */
+async function resolveSplitPersonLifterId(db, {
+    person,
+    splitIndex,
+    originalAthleteName,
+    collapsedLifterId,
+    donorLifterId
+}) {
+    const memNum = person.membershipNumber ? String(person.membershipNumber).trim() : null;
+    const personInternalId = (person.internal_id != null && String(person.internal_id).trim() !== '')
+        ? Number(person.internal_id)
+        : null;
+    const targetNormName = normalizeAthleteName(originalAthleteName);
+
+    if (person.lifter_id) {
+        return { targetId: Number(person.lifter_id), resolvedBy: 'explicit_lifter_id', personInternalId, memNum };
+    }
+
+    const tableApi = db.from('usaw_lifters');
+    const canSelect = Boolean(tableApi && typeof tableApi.select === 'function');
+
+    // Priority 2: Match strictly by Sport80 internal_id
+    if (canSelect && personInternalId != null && Number.isFinite(personInternalId)) {
+        const { data: intRows, error: intErr } = await db
+            .from('usaw_lifters')
+            .select('lifter_id, athlete_name, membership_number, internal_id')
+            .eq('internal_id', personInternalId)
+            .order('lifter_id', { ascending: true })
+            .limit(5);
+
+        if (intErr) {
+            throw new Error(`Failed to look up usaw_lifters by internal_id=${personInternalId}: ${intErr.message}`);
+        }
+        if (intRows && intRows.length > 0) {
+            const nameMatched = intRows.find(r => normalizeAthleteName(r.athlete_name) === targetNormName) || intRows[0];
+            return { targetId: nameMatched.lifter_id, resolvedBy: 'internal_id', personInternalId, memNum };
+        }
+    }
+
+    // Priority 3: Match by membership_number (preferring matching athlete_name and compatible internal_id)
+    if (canSelect && memNum) {
+        const { data: memRows, error: memErr } = await db
+            .from('usaw_lifters')
+            .select('lifter_id, athlete_name, membership_number, internal_id')
+            .eq('membership_number', memNum)
+            .order('lifter_id', { ascending: true });
+
+        if (memErr) {
+            throw new Error(`Failed to look up usaw_lifters by membership_number=${memNum}: ${memErr.message}`);
+        }
+
+        const compatibleRows = (memRows || []).filter(r => {
+            if (personInternalId != null && r.internal_id != null && Number(r.internal_id) !== personInternalId) {
+                return false;
+            }
+            return true;
+        });
+
+        const exactNameMatch = compatibleRows.find(r => normalizeAthleteName(r.athlete_name) === targetNormName);
+        if (exactNameMatch) {
+            return { targetId: exactNameMatch.lifter_id, resolvedBy: 'membership_number', personInternalId, memNum };
+        }
+    }
+
+    // Priority 4 (Person 1 only): Fallback to collapsedLifterId / donorLifterId ONLY if identity-compatible
+    if (splitIndex === 0) {
+        const fallbackCandidates = [collapsedLifterId, donorLifterId]
+            .filter((id, idx, arr) => typeof id === 'number' && id > 0 && arr.indexOf(id) === idx);
+
+        for (const candidateId of fallbackCandidates) {
+            const existingRow = await fetchUsawLifterById(db, candidateId);
+            if (!existingRow) {
+                return { targetId: candidateId, resolvedBy: 'collapsed_fallback', personInternalId, memNum };
+            }
+
+            const existingInt = existingRow.internal_id != null ? Number(existingRow.internal_id) : null;
+            const existingMem = existingRow.membership_number != null && String(existingRow.membership_number).trim() !== ''
+                ? String(existingRow.membership_number).trim()
+                : null;
+
+            const hasInternalIdConflict = personInternalId != null && existingInt != null && existingInt !== personInternalId;
+            const hasMembershipConflict = memNum != null && existingMem != null && existingMem !== memNum;
+
+            if (hasInternalIdConflict || hasMembershipConflict) {
+                console.warn(
+                    `  ⚠️ Refusing to bind Person 1 (internal_id=${personInternalId || 'null'}, membership_number=${memNum || 'null'}) ` +
+                    `to anchor usaw_lifters.lifter_id=${candidateId} (internal_id=${existingInt || 'null'}, membership_number=${existingMem || 'null'}).`
+                );
+                continue;
+            }
+
+            return { targetId: candidateId, resolvedBy: 'collapsed_fallback', personInternalId, memNum };
+        }
+    }
+
+    return { targetId: null, resolvedBy: null, personInternalId, memNum };
+}
+
+/**
  * Resolve the target lifter_id for a triaged unidentifiedCompetition card.
  * Prefers explicit assigned_lifter_id / target_lifter_id over legacy
  * membershipNumber and split_plan.splits array indices.
@@ -549,106 +710,106 @@ async function executeSplit(queueItem, options = {}) {
     // Step 1: Resolve or provision distinct usaw_lifters records for Persons 1..N
     for (let i = 0; i < splitPlan.splits.length; i++) {
         const person = splitPlan.splits[i];
-        const memNum = person.membershipNumber ? String(person.membershipNumber).trim() : null;
-        let targetId = person.lifter_id || null;
+        const resolved = await resolveSplitPersonLifterId(db, {
+            person,
+            splitIndex: i,
+            originalAthleteName,
+            collapsedLifterId,
+            donorLifterId
+        });
+        const memNum = resolved.memNum;
+        const personInternalId = resolved.personInternalId;
+        let targetId = resolved.targetId;
 
-        if (i === 0) {
-            // Person 1: If collapsedLifterId > 0, retain it as canonical Person 1
-            if (!targetId && collapsedLifterId > 0) {
-                targetId = collapsedLifterId;
+        if (targetId && memNum && i === 0) {
+            const existingTargetRow = await fetchUsawLifterById(db, targetId);
+            if (existingTargetRow) {
+                const existingInt = existingTargetRow.internal_id != null ? Number(existingTargetRow.internal_id) : null;
+                const existingMem = existingTargetRow.membership_number != null && String(existingTargetRow.membership_number).trim() !== ''
+                    ? String(existingTargetRow.membership_number).trim()
+                    : null;
+
+                if (personInternalId != null && existingInt != null && existingInt !== personInternalId) {
+                    throw new Error(
+                        `Refusing to update usaw_lifters.lifter_id=${targetId}: existing internal_id=${existingInt} conflicts with Person 1 internal_id=${personInternalId}.`
+                    );
+                }
+
+                if (existingMem && existingMem !== memNum) {
+                    throw new Error(
+                        `Refusing to overwrite usaw_lifters.lifter_id=${targetId} membership_number=${existingMem} with ${memNum} during homonym split execution.`
+                    );
+                }
+
+                if (!existingMem) {
+                    const effectiveInternalId = existingInt != null ? existingInt : personInternalId;
+                    const collidingRow = await findCrossInternalIdMembershipCollision(db, memNum, targetId, effectiveInternalId);
+                    if (collidingRow) {
+                        throw new Error(
+                            `Refusing to assign membership_number=${memNum} to usaw_lifters.lifter_id=${targetId} (internal_id=${effectiveInternalId || 'null'}): ` +
+                            `already owned by usaw_lifters.lifter_id=${collidingRow.lifter_id} ("${collidingRow.athlete_name}", internal_id=${collidingRow.internal_id || 'null'}).`
+                        );
+                    }
+
+                    if (!dryRun) {
+                        const { error: memUpdErr } = await db
+                            .from('usaw_lifters')
+                            .update({
+                                membership_number: memNum,
+                                athlete_name: originalAthleteName,
+                                updated_at: new Date().toISOString()
+                            })
+                            .eq('lifter_id', targetId);
+                        if (memUpdErr) {
+                            throw new Error(`Failed to update membership_number on usaw_lifters.lifter_id=${targetId}: ${memUpdErr.message}`);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!targetId) {
+            if (memNum) {
+                const collidingRow = await findCrossInternalIdMembershipCollision(db, memNum, null, personInternalId);
+                if (collidingRow) {
+                    throw new Error(
+                        `Refusing to insert new usaw_lifters row for "${originalAthleteName}" with membership_number=${memNum} (internal_id=${personInternalId || 'null'}): ` +
+                        `already owned by usaw_lifters.lifter_id=${collidingRow.lifter_id} ("${collidingRow.athlete_name}", internal_id=${collidingRow.internal_id || 'null'}).`
+                    );
+                }
             }
 
-            // Fallback: Check if usaw_lifters already has a record for Person 1
-            if (!targetId && memNum) {
-                const { data: lookup1 } = await db
+            if (dryRun) {
+                targetId = `SIMULATED_NEW_LIFTER_P${i + 1}`;
+                console.log(`  👤 Person ${i + 1} (Index ${i}): [DRY RUN] Would create new usaw_lifters row for Member #: ${memNum || 'N/A'}`);
+            } else {
+                const insertPayload = {
+                    athlete_name: originalAthleteName,
+                    membership_number: memNum,
+                    created_at: new Date().toISOString(),
+                    updated_at: new Date().toISOString()
+                };
+                if (personInternalId != null && Number.isFinite(personInternalId)) {
+                    insertPayload.internal_id = personInternalId;
+                }
+
+                const { data: insertRes, error: insertErr } = await db
                     .from('usaw_lifters')
+                    .insert(insertPayload)
                     .select('lifter_id')
-                    .eq('athlete_name', originalAthleteName)
-                    .eq('membership_number', memNum)
-                    .limit(1);
+                    .single();
 
-                if (lookup1 && lookup1.length > 0) {
-                    targetId = lookup1[0].lifter_id;
-                }
+                if (insertErr) throw new Error(`Failed to create lifter for Person ${i + 1}: ${insertErr.message}`);
+                targetId = insertRes.lifter_id;
+                console.log(`  👤 Person ${i + 1} (Index ${i}): Created new lifter_id ${targetId} (Member #: ${memNum || 'N/A'})`);
             }
-
-            if (!targetId && donorLifterId) {
-                targetId = donorLifterId;
-            }
-
-            if (targetId && memNum && !dryRun) {
-                await db
-                    .from('usaw_lifters')
-                    .update({
-                        membership_number: memNum,
-                        athlete_name: originalAthleteName,
-                        updated_at: new Date().toISOString()
-                    })
-                    .eq('lifter_id', targetId);
-            }
-
-            if (!targetId) {
-                if (dryRun) {
-                    targetId = 'SIMULATED_NEW_LIFTER_P1';
-                } else {
-                    const { data: insertRes1, error: insertErr1 } = await db
-                        .from('usaw_lifters')
-                        .insert({
-                            athlete_name: originalAthleteName,
-                            membership_number: memNum,
-                            created_at: new Date().toISOString(),
-                            updated_at: new Date().toISOString()
-                        })
-                        .select('lifter_id')
-                        .single();
-
-                    if (insertErr1) throw new Error(`Failed to create lifter for Person 1: ${insertErr1.message}`);
-                    targetId = insertRes1.lifter_id;
-                }
-            }
-
+        } else if (i === 0) {
             if (!donorLifterId && typeof targetId === 'number') {
                 donorLifterId = targetId;
             }
-            console.log(`  👤 Person 1 (Index 0): Resolved primary lifter_id ${targetId} (Member #: ${memNum || 'N/A'})`);
+            console.log(`  👤 Person 1 (Index 0): Resolved primary lifter_id ${targetId} via ${resolved.resolvedBy} (Member #: ${memNum || 'N/A'})`);
         } else {
-            // Person 2..N: Check if an existing row matches this person, or insert a new one
-            if (!targetId && memNum) {
-                const { data: lookup } = await db
-                    .from('usaw_lifters')
-                    .select('lifter_id')
-                    .eq('athlete_name', originalAthleteName)
-                    .eq('membership_number', memNum)
-                    .limit(1);
-
-                if (lookup && lookup.length > 0) {
-                    targetId = lookup[0].lifter_id;
-                    console.log(`  👤 Person ${i + 1} (Index ${i}): Found existing lifter_id ${targetId} (Member #: ${memNum})`);
-                }
-            }
-
-            // If no record exists yet for Person N, insert a new usaw_lifters row
-            if (!targetId) {
-                if (dryRun) {
-                    targetId = `SIMULATED_NEW_LIFTER_P${i + 1}`;
-                    console.log(`  👤 Person ${i + 1} (Index ${i}): [DRY RUN] Would create new usaw_lifters row for Member #: ${memNum || 'N/A'}`);
-                } else {
-                    const { data: insertRes, error: insertErr } = await db
-                        .from('usaw_lifters')
-                        .insert({
-                            athlete_name: originalAthleteName,
-                            membership_number: memNum,
-                            created_at: new Date().toISOString(),
-                            updated_at: new Date().toISOString()
-                        })
-                        .select('lifter_id')
-                        .single();
-
-                    if (insertErr) throw new Error(`Failed to create lifter for Person ${i + 1}: ${insertErr.message}`);
-                    targetId = insertRes.lifter_id;
-                    console.log(`  👤 Person ${i + 1} (Index ${i}): Created new lifter_id ${targetId} (Member #: ${memNum || 'N/A'})`);
-                }
-            }
+            console.log(`  👤 Person ${i + 1} (Index ${i}): Found existing lifter_id ${targetId} via ${resolved.resolvedBy} (Member #: ${memNum || 'N/A'})`);
         }
 
         targetLifterIds.push(targetId);
@@ -984,6 +1145,8 @@ module.exports = {
     executeSplit,
     applyResultReassignment,
     resolveTriagedCardTarget,
+    resolveSplitPersonLifterId,
+    findCrossInternalIdMembershipCollision,
     isUniquePerformanceCollision,
     comparePerformanceRows,
     buildDeletedRowSnapshot,

@@ -846,8 +846,10 @@ async function extractInternalIdByClicking(page, divisionCode, startDate, endDat
                         cj = cjStr && !isNaN(parseFloat(cjStr)) && parseFloat(cjStr) < 400 ? parseFloat(cjStr) : null;
                     }
 
-                    if (athleteName.toLowerCase().includes(targetName.toLowerCase()) ||
-                        targetName.toLowerCase().includes(athleteName.toLowerCase())) {
+                    const normRowName = athleteName.replace(/\s+/g, ' ').trim().toLowerCase();
+                    const normTargetName = targetName.replace(/\s+/g, ' ').trim().toLowerCase();
+                    if (normRowName.includes(normTargetName) ||
+                        normTargetName.includes(normRowName)) {
 
                         // DEBUG row content
                         const debugCells = cells.map((c, i) => isCardView ? c.textContent.trim() : `[${i}] ${c.textContent.trim()}`);
@@ -1204,13 +1206,37 @@ async function scrapeDivisionRankings(page, divisionCode, startDate, endDate) {
     }
 }
 
+function normalizeNameForComparison(name) {
+    return String(name || '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function buildWhitespaceNameVariants(name) {
+    const trimmed = String(name || '').trim();
+    if (!trimmed) return [];
+    const singleSpaced = trimmed.replace(/\s+/g, ' ');
+    const variants = new Set([trimmed, singleSpaced]);
+    if (singleSpaced.includes(' ')) {
+        variants.add(singleSpaced.replace(/ /g, '  '));
+    }
+    return Array.from(variants);
+}
+
 async function batchEnrichAthletes(scrapedAthletes, startDate, endDate, ageCategory, weightClass, forceUpdate = false, targetLifterName = null, dryRun = false, skipTargetLifterMembershipUpdate = false) {
     if (scrapedAthletes.length === 0) return;
 
     console.log(`    📊 Batch enrichment: Processing ${scrapedAthletes.length} athletes from scraped data...`);
 
-    // Get athlete names to query
-    const athleteNames = scrapedAthletes.map(a => a.athleteName).filter(name => name);
+    // Get athlete names to query (include single- and double-space variants so legacy rows match)
+    const athleteNameSet = new Set();
+    scrapedAthletes.forEach(a => {
+        if (a.athleteName) {
+            buildWhitespaceNameVariants(a.athleteName).forEach(v => athleteNameSet.add(v));
+        }
+    });
+    if (targetLifterName) {
+        buildWhitespaceNameVariants(targetLifterName).forEach(v => athleteNameSet.add(v));
+    }
+    const athleteNames = Array.from(athleteNameSet);
     if (athleteNames.length === 0) return;
 
     // Query database for athletes in this division/date range who have missing data
@@ -1237,20 +1263,20 @@ async function batchEnrichAthletes(scrapedAthletes, startDate, endDate, ageCateg
 
     // Build a map of name counts to detect duplicates
     const nameCounts = scrapedAthletes.reduce((acc, a) => {
-        const key = a.athleteName.toLowerCase();
+        const key = normalizeNameForComparison(a.athleteName);
         acc[key] = (acc[key] || 0) + 1;
         return acc;
     }, {});
 
     for (const dbResult of potentialResults) {
-        const nameLower = dbResult.lifter_name.toLowerCase();
+        const nameLower = normalizeNameForComparison(dbResult.lifter_name);
         let scrapedAthlete = null;
 
         // Handle duplicates via Total disambiguation
         if (nameCounts[nameLower] > 1) {
             if (dbResult.total !== null && dbResult.total !== undefined) {
                 const dbTotal = parseFloat(dbResult.total);
-                const candidates = scrapedAthletes.filter(a => a.athleteName.toLowerCase() === nameLower);
+                const candidates = scrapedAthletes.filter(a => normalizeNameForComparison(a.athleteName) === nameLower);
 
                 // Find candidate with matching total (tolerance 0.1)
                 scrapedAthlete = candidates.find(a => {
@@ -1270,14 +1296,14 @@ async function batchEnrichAthletes(scrapedAthletes, startDate, endDate, ageCateg
             }
         } else {
             scrapedAthlete = scrapedAthletes.find(a =>
-                a.athleteName.toLowerCase() === nameLower
+                normalizeNameForComparison(a.athleteName) === nameLower
             );
         }
 
         if (scrapedAthlete) {
             // SCOPED FORCE: Only force update if this is the target lifter
             // All other athletes get standard "fill missing only" treatment
-            const isTarget = targetLifterName && dbResult.lifter_name.toLowerCase() === targetLifterName.toLowerCase();
+            const isTarget = targetLifterName && normalizeNameForComparison(dbResult.lifter_name) === normalizeNameForComparison(targetLifterName);
             const shouldForce = forceUpdate && isTarget;
 
             // Update meet results
@@ -1355,7 +1381,7 @@ async function batchEnrichAthletes(scrapedAthletes, startDate, endDate, ageCateg
             const isAmbiguousTargetLifter = skipTargetLifterMembershipUpdate &&
                 targetLifterName &&
                 dbResult.lifter_name &&
-                dbResult.lifter_name.trim().toLowerCase() === targetLifterName.trim().toLowerCase();
+                normalizeNameForComparison(dbResult.lifter_name) === normalizeNameForComparison(targetLifterName);
 
             if (scrapedAthlete.membershipNumber && !isAmbiguousTargetLifter) {
                 // Clean the number (remove # prefix if present)
@@ -1364,21 +1390,48 @@ async function batchEnrichAthletes(scrapedAthletes, startDate, endDate, ageCateg
                 if (cleanMemNum) {
                     const { data: lifterData, error: lifterFetchError } = await supabase
                         .from('usaw_lifters')
-                        .select('lifter_id, membership_number')
+                        .select('lifter_id, membership_number, internal_id')
                         .eq('lifter_id', dbResult.lifter_id)
                         .single();
 
-                    if (!lifterFetchError && lifterData && (!lifterData.membership_number || lifterData.membership_number.toString() !== cleanMemNum)) {
-                        if (dryRun) {
-                            console.log(`      [DRY RUN] Would enrich membership_number ${cleanMemNum} for ${dbResult.lifter_name}`);
-                        } else {
-                            const { error: memUpdateError } = await supabase
-                                .from('usaw_lifters')
-                                .update({ membership_number: cleanMemNum })
-                                .eq('lifter_id', dbResult.lifter_id);
+                    if (!lifterFetchError && lifterData) {
+                        const existingMem = lifterData.membership_number != null && String(lifterData.membership_number).trim() !== ''
+                            ? String(lifterData.membership_number).trim()
+                            : null;
 
-                            if (!memUpdateError) {
-                                console.log(`      💳 Enriched membership_number ${cleanMemNum} for ${dbResult.lifter_name}`);
+                        if (existingMem && existingMem !== cleanMemNum) {
+                            // Never overwrite an existing non-null membership_number during unverified batch enrichment
+                            console.log(`      ⛔ Skipping batch membership_number overwrite on usaw_lifters.lifter_id=${dbResult.lifter_id} ("${dbResult.lifter_name}"): existing=${existingMem} !== scraped=${cleanMemNum}`);
+                        } else if (!existingMem) {
+                            // Guard against creating a cross-internal_id membership_number collision
+                            const { data: collidingOwners, error: colErr } = await supabase
+                                .from('usaw_lifters')
+                                .select('lifter_id, athlete_name, internal_id')
+                                .eq('membership_number', cleanMemNum)
+                                .neq('lifter_id', dbResult.lifter_id);
+
+                            const hasCollision = !colErr && (collidingOwners || []).some(owner => {
+                                if (owner.internal_id != null && lifterData.internal_id != null && String(owner.internal_id) === String(lifterData.internal_id)) {
+                                    return false;
+                                }
+                                return true;
+                            });
+
+                            if (colErr) {
+                                console.warn(`      ⚠️ Failed to check membership_number=${cleanMemNum} collisions for usaw_lifters.lifter_id=${dbResult.lifter_id}: ${colErr.message}`);
+                            } else if (hasCollision) {
+                                console.log(`      ⛔ Skipping batch membership_number=${cleanMemNum} on usaw_lifters.lifter_id=${dbResult.lifter_id} ("${dbResult.lifter_name}"): already owned by another usaw_lifters row`);
+                            } else if (dryRun) {
+                                console.log(`      [DRY RUN] Would enrich usaw_lifters.lifter_id=${dbResult.lifter_id}: membership_number=${cleanMemNum} ("${dbResult.lifter_name}")`);
+                            } else {
+                                const { error: memUpdateError } = await supabase
+                                    .from('usaw_lifters')
+                                    .update({ membership_number: cleanMemNum })
+                                    .eq('lifter_id', dbResult.lifter_id);
+
+                                if (!memUpdateError) {
+                                    console.log(`      💳 Enriched usaw_lifters.lifter_id=${dbResult.lifter_id}: membership_number=${cleanMemNum} ("${dbResult.lifter_name}")`);
+                                }
                             }
                         }
                     }
@@ -1773,10 +1826,11 @@ async function runBase64UrlLookupProtocol(lifterName, potentialLifterIds, target
 
         // VERIFICATION - Check if target lifter was found
         let targetAthlete = null;
+        const normalizedTargetName = normalizeNameForComparison(lifterName);
 
         if (expectedTotal) {
             targetAthlete = scrapedAthletes.find(a =>
-                a.athleteName.toLowerCase() === lifterName.toLowerCase() &&
+                normalizeNameForComparison(a.athleteName) === normalizedTargetName &&
                 a.total &&
                 Math.abs(parseFloat(a.total) - parseFloat(expectedTotal)) <= 0.1
             );
@@ -1785,12 +1839,12 @@ async function runBase64UrlLookupProtocol(lifterName, potentialLifterIds, target
                 console.log(`    ⚠️ Precise match with Total ${expectedTotal} failed. Trying name-only match as fallback...`);
                 // Fallback to name only if precise total match fails (maybe total logic differs slightly)
                 targetAthlete = scrapedAthletes.find(a =>
-                    a.athleteName.toLowerCase() === lifterName.toLowerCase()
+                    normalizeNameForComparison(a.athleteName) === normalizedTargetName
                 );
             }
         } else {
             targetAthlete = scrapedAthletes.find(a =>
-                a.athleteName.toLowerCase() === lifterName.toLowerCase()
+                normalizeNameForComparison(a.athleteName) === normalizedTargetName
             );
         }
 

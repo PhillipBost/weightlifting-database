@@ -147,16 +147,74 @@ async function createNewLifter(athleteData) {
 }
 
 async function findLifterByName(athleteName) {
+    const cleanName = String(athleteName || '').replace(/\s+/g, ' ').trim();
+    if (!cleanName) return [];
+
+    const doubleSpaced = cleanName.replace(/ /g, '  ');
+    const nameFilter = doubleSpaced !== cleanName
+        ? `athlete_name.ilike.${cleanName},athlete_name.ilike.${doubleSpaced}`
+        : `athlete_name.ilike.${cleanName}`;
+
     const { data: lifters, error } = await supabase
         .from('usaw_lifters')
-        .select('lifter_id, athlete_name, membership_number')
-        .eq('athlete_name', athleteName);
+        .select('lifter_id, athlete_name, membership_number, internal_id')
+        .or(nameFilter)
+        .order('lifter_id', { ascending: true });
 
     if (error) {
         throw new Error(`Error finding lifter: ${error.message}`);
     }
 
-    return lifters;
+    return lifters || [];
+}
+
+async function hasMembershipCollisionWithOtherLifter(lifterId, membershipNumber, targetInternalId = null) {
+    const { data: collidingRows, error } = await supabase
+        .from('usaw_lifters')
+        .select('lifter_id, athlete_name, internal_id')
+        .eq('membership_number', membershipNumber)
+        .neq('lifter_id', lifterId);
+
+    if (error) {
+        throw new Error(`Error checking membership_number collision: ${error.message}`);
+    }
+
+    for (const row of (collidingRows || [])) {
+        const rowInt = row.internal_id != null ? Number(row.internal_id) : null;
+        const tgtInt = targetInternalId != null ? Number(targetInternalId) : null;
+        if (rowInt != null && tgtInt != null && rowInt === tgtInt) {
+            continue;
+        }
+        return row;
+    }
+    return null;
+}
+
+async function hasMeetResultNearLiftDate(lifterId, liftDateRaw) {
+    if (!liftDateRaw) return false;
+    const liftDate = new Date(liftDateRaw.toString().trim());
+    if (Number.isNaN(liftDate.getTime())) return false;
+
+    const dateMinus5 = new Date(liftDate);
+    dateMinus5.setDate(liftDate.getDate() - 5);
+    const datePlus5 = new Date(liftDate);
+    datePlus5.setDate(liftDate.getDate() + 5);
+
+    const startDate = dateMinus5.toISOString().split('T')[0];
+    const endDate = datePlus5.toISOString().split('T')[0];
+
+    const { count, error } = await supabase
+        .from('usaw_meet_results')
+        .select('*', { count: 'exact', head: true })
+        .eq('lifter_id', lifterId)
+        .gte('date', startDate)
+        .lte('date', endDate);
+
+    if (error) {
+        throw new Error(`Error checking meet result corroboration: ${error.message}`);
+    }
+
+    return (count || 0) > 0;
 }
 
 async function batchUpdateLifters(lifterUpdates) {
@@ -418,27 +476,83 @@ async function processAthleteCSVFile(filePath, errorLogger) {
                     lifterId = lifter.lifter_id;
                     console.log(`    ✅ Using lifter_id ${lifterId} for ${athleteName}`);
                 } else {
-                    // Found exactly one lifter (original logic)
+                    // Found exactly one lifter — guard against overwriting an existing homonym
                     lifter = matchingLifters[0];
                     lifterId = lifter.lifter_id;
+
+                    const parsedCsvMem = athleteData.membership_number != null && String(athleteData.membership_number).trim() !== ''
+                        ? parseInt(String(athleteData.membership_number).replace(/[^\d]/g, ''), 10)
+                        : null;
+                    const csvMemNum = parsedCsvMem && !Number.isNaN(parsedCsvMem) ? parsedCsvMem : null;
+                    const existingMemNum = lifter.membership_number != null && String(lifter.membership_number).trim() !== ''
+                        ? parseInt(String(lifter.membership_number).replace(/[^\d]/g, ''), 10)
+                        : null;
+
+                    if (csvMemNum && existingMemNum && existingMemNum !== csvMemNum) {
+                        console.log(
+                            `  ⛔ HOMONYM_MEMBERSHIP_CONFLICT: Refusing to overwrite usaw_lifters.lifter_id=${lifterId} ("${lifter.athlete_name}", ` +
+                            `internal_id=${lifter.internal_id || 'null'}) membership_number=${existingMemNum} with ${csvMemNum}`
+                        );
+                        errorLogger.logError(
+                            athleteName,
+                            csvMemNum,
+                            'HOMONYM_MEMBERSHIP_CONFLICT',
+                            `Existing lifter_id=${lifterId} already holds membership_number=${existingMemNum}; refused overwrite with ${csvMemNum}.`
+                        );
+                        duplicateCount++;
+                        continue;
+                    }
+
+                    if (csvMemNum && !existingMemNum) {
+                        const collidingOwner = await hasMembershipCollisionWithOtherLifter(lifterId, csvMemNum, lifter.internal_id);
+                        if (collidingOwner) {
+                            console.log(
+                                `  ⛔ MEMBERSHIP_COLLISION_SKIP: membership_number=${csvMemNum} already owned by usaw_lifters.lifter_id=${collidingOwner.lifter_id} ` +
+                                `("${collidingOwner.athlete_name}", internal_id=${collidingOwner.internal_id || 'null'}); skipping usaw_lifters.lifter_id=${lifterId}`
+                            );
+                            errorLogger.logError(
+                                athleteName,
+                                csvMemNum,
+                                'MEMBERSHIP_COLLISION_SKIP',
+                                `membership_number=${csvMemNum} already assigned to lifter_id=${collidingOwner.lifter_id}; skipped lifter_id=${lifterId}.`
+                            );
+                            duplicateCount++;
+                            continue;
+                        }
+
+                        const hasCorroboratingResult = await hasMeetResultNearLiftDate(lifterId, athleteData.lift_date);
+                        if (!hasCorroboratingResult) {
+                            console.log(
+                                `  ⏭️ UNCORROBORATED_MEMBERSHIP_SKIP: usaw_lifters.lifter_id=${lifterId} ("${lifter.athlete_name}") has no usaw_meet_results ` +
+                                `within ±5 days of lift_date=${athleteData.lift_date || 'null'}; skipping membership_number=${csvMemNum}`
+                            );
+                            errorLogger.logError(
+                                athleteName,
+                                csvMemNum,
+                                'UNCORROBORATED_MEMBERSHIP_SKIP',
+                                `No usaw_meet_results row for lifter_id=${lifterId} within ±5 days of ${athleteData.lift_date || 'null'}; skipped membership_number write.`
+                            );
+                            duplicateCount++;
+                            continue;
+                        }
+                    }
                 }
 
-                // Check if membership number needs updating
-                const membershipChanged = athleteData.membership_number &&
-                    lifter.membership_number !== parseInt(athleteData.membership_number);
+                // Only enqueue lifter membership_number update when filling a NULL membership_number
+                const parsedUpdateMem = athleteData.membership_number != null && String(athleteData.membership_number).trim() !== ''
+                    ? parseInt(String(athleteData.membership_number).replace(/[^\d]/g, ''), 10)
+                    : null;
+                const validUpdateMem = parsedUpdateMem && !Number.isNaN(parsedUpdateMem) ? parsedUpdateMem : null;
+                const hasExistingMem = lifter.membership_number != null && String(lifter.membership_number).trim() !== '';
 
-                if (membershipChanged) {
-                    console.log(`  🔄 Membership change detected for ${athleteName}: ${lifter.membership_number} → ${athleteData.membership_number}`);
+                if (validUpdateMem && !hasExistingMem) {
+                    console.log(`  💾 Filling NULL membership_number on usaw_lifters.lifter_id=${lifterId} ("${athleteName}"): ${validUpdateMem}`);
+                    lifterUpdates.push({
+                        lifter_id: lifterId,
+                        membership_number: validUpdateMem,
+                        athlete_name: athleteName
+                    });
                 }
-
-                // Prepare lifter update (only membership number now)
-                const updateData = {
-                    lifter_id: lifterId,
-                    membership_number: athleteData.membership_number ? parseInt(athleteData.membership_number) : lifter.membership_number,
-                    athlete_name: athleteName
-                };
-
-                lifterUpdates.push(updateData);
 
                 // Update recent meet_results with biographical data
                 const meetResultsUpdate = await updateRecentMeetResultsWithBiographicalData(

@@ -17,10 +17,12 @@ const { createClient } = require('@supabase/supabase-js');
 const args = minimist(process.argv.slice(2));
 const isDryRun = args['dry-run'] === true;
 
-const supabase = createClient(
-    process.env.SUPABASE_URL,
-    process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY
-);
+const supabase = (process.env.SUPABASE_URL && (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY))
+    ? createClient(
+        process.env.SUPABASE_URL,
+        process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY
+    )
+    : null;
 
 function normalizeName(s) {
     return (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -90,6 +92,217 @@ function isMinorClericalTypo(nameA, nameB) {
     return false;
 }
 
+function setsAreDisjointNonEmpty(setA, setB) {
+    if (!setA || !setB || setA.size === 0 || setB.size === 0) return false;
+    for (const val of setA) {
+        if (setB.has(val)) return false;
+    }
+    return true;
+}
+
+function summarizeLifterStats(stat) {
+    return {
+        birth_years: stat?.birthYears ? Array.from(stat.birthYears).sort((a, b) => a - b) : [],
+        genders: stat?.genders ? Array.from(stat.genders).sort() : [],
+        wsos: stat?.wsos ? Array.from(stat.wsos).sort() : [],
+        clubs: stat?.clubs ? Array.from(stat.clubs).sort() : [],
+        meet_count: stat?.count || 0
+    };
+}
+
+function buildMemberCollisionReviewRecord(membershipNumber, group, lifterStats, { includeNote = false, detectedAt = new Date().toISOString() } = {}) {
+    const sortedGroup = [...group].sort((a, b) => a.lifter_id - b.lifter_id);
+    const primary = sortedGroup[0];
+    const pNorm = normalizeName(primary.athlete_name);
+    const candidate = sortedGroup.slice(1).find(g => normalizeName(g.athlete_name) !== pNorm) || sortedGroup[1];
+    const cNorm = normalizeName(candidate.athlete_name);
+
+    const pStat = lifterStats.get(primary.lifter_id) || {};
+    const cStat = lifterStats.get(candidate.lifter_id) || {};
+    const pEarlier = (pStat.minDate || '9999') <= (cStat.minDate || '9999');
+    let former = pEarlier ? primary : candidate;
+    let formerStat = pEarlier ? pStat : cStat;
+    let canonical = pEarlier ? candidate : primary;
+    let canonicalStat = pEarlier ? cStat : pStat;
+
+    const distinctInternalIds = Array.from(
+        new Set(
+            sortedGroup
+                .map(g => g.internal_id)
+                .filter(v => v !== null && v !== undefined && String(v).trim() !== '')
+                .map(Number)
+                .filter(Number.isFinite)
+        )
+    );
+    const hasDistinctInternalIds = distinctInternalIds.length > 1;
+    const birthYearConflict = setsAreDisjointNonEmpty(pStat.birthYears, cStat.birthYears);
+    const genderConflict = setsAreDisjointNonEmpty(pStat.genders, cStat.genders);
+    const wsoConflict = setsAreDisjointNonEmpty(pStat.wsos, cStat.wsos);
+    const hasDemographicDivergence = birthYearConflict || genderConflict || wsoConflict;
+
+    let category;
+    let title;
+    let issueType;
+    let displayFormerName;
+    let note;
+    let confidenceScore = 95;
+    let collisionWarning = null;
+
+    if (pNorm === cNorm) {
+        category = 'duplicate_profile';
+        displayFormerName = false;
+        if (hasDistinctInternalIds) {
+            issueType = 'membership_number_collision';
+            confidenceScore = hasDemographicDivergence ? 30 : 45;
+            title = `Duplicate Profile Records: ${canonical.athlete_name.trim()} (Member #${membershipNumber}) — Distinct Sport80 IDs`;
+            collisionWarning = `Distinct Sport80 internal_ids detected (${distinctInternalIds.join(', ')})${hasDemographicDivergence ? ' with diverging demographics/WSO' : ''}; verify Sport80 membership ownership before consolidating.`;
+            note = collisionWarning;
+        } else {
+            issueType = 'duplicate_profile';
+            title = `Duplicate Profile Records: ${canonical.athlete_name.trim()} (Member #${membershipNumber})`;
+            note = 'Multiple distinct account rows exist for the same member number under identical names.';
+        }
+    } else if (
+        isDataDefectString(primary.athlete_name) ||
+        isDataDefectString(candidate.athlete_name) ||
+        isMinorClericalTypo(primary.athlete_name, candidate.athlete_name)
+    ) {
+        const pDefect = isDataDefectString(primary.athlete_name);
+        const cDefect = isDataDefectString(candidate.athlete_name);
+        if (pDefect && !cDefect) {
+            former = primary; formerStat = pStat;
+            canonical = candidate; canonicalStat = cStat;
+        } else if (cDefect && !pDefect) {
+            former = candidate; formerStat = cStat;
+            canonical = primary; canonicalStat = pStat;
+        }
+
+        category = 'data_hygiene_typo';
+        title = `Data Hygiene Correction: "${former.athlete_name.trim()}" → "${canonical.athlete_name.trim()}" (Member #${membershipNumber})`;
+        issueType = 'data_hygiene_typo';
+        displayFormerName = false;
+        note = 'Clerical misspelling, placeholder string, or data entry artifact in athlete name.';
+        if (hasDistinctInternalIds) {
+            confidenceScore = hasDemographicDivergence ? 40 : 60;
+            collisionWarning = `Distinct Sport80 internal_ids detected (${distinctInternalIds.join(', ')}); verify Sport80 membership ownership before merging.`;
+        }
+    } else {
+        category = 'name_change_merge';
+        title = `Name Change: "${former.athlete_name.trim()}" → "${canonical.athlete_name.trim()}" (Member #${membershipNumber})`;
+        issueType = 'name_change';
+        displayFormerName = true;
+        note = 'Athletes share identical USAW membership number with different recorded names (e.g. marriage or legal name amendment).';
+        if (hasDistinctInternalIds) {
+            confidenceScore = hasDemographicDivergence ? 40 : 60;
+            collisionWarning = `Distinct Sport80 internal_ids detected (${distinctInternalIds.join(', ')}); verify Sport80 membership ownership before merging.`;
+        }
+    }
+
+    const evidence = {
+        membership_number: membershipNumber,
+        primary_name: primary.athlete_name,
+        candidate_name: candidate.athlete_name,
+        internal_ids: sortedGroup.map(g => g.internal_id).filter(Boolean),
+        distinct_internal_id_collision: hasDistinctInternalIds,
+        ...(collisionWarning ? { collision_warning: collisionWarning } : {}),
+        lifter_count: sortedGroup.length,
+        issue_type: issueType,
+        display_former_name: displayFormerName,
+        ...(includeNote ? { note } : {}),
+        ...(detectedAt ? { detected_at: detectedAt } : {}),
+        demographic_comparison: {
+            primary: {
+                lifter_id: primary.lifter_id,
+                internal_id: primary.internal_id ?? null,
+                ...summarizeLifterStats(pStat)
+            },
+            candidate: {
+                lifter_id: candidate.lifter_id,
+                internal_id: candidate.internal_id ?? null,
+                ...summarizeLifterStats(cStat)
+            },
+            birth_year_conflict: birthYearConflict,
+            gender_conflict: genderConflict,
+            wso_conflict: wsoConflict
+        },
+        timeline: {
+            former_name: former.athlete_name,
+            former_start_year: formerStat.startYear || null,
+            former_end_year: formerStat.endYear || null,
+            canonical_name: canonical.athlete_name,
+            canonical_start_year: canonicalStat.startYear || null,
+            former_meet_count: formerStat.count || 0,
+            canonical_meet_count: canonicalStat.count || 0
+        }
+    };
+
+    return {
+        category,
+        status: 'PENDING',
+        title,
+        primary_entity_type: 'usaw_lifters',
+        primary_entity_id: primary.lifter_id,
+        candidate_entity_type: 'usaw_lifters',
+        candidate_entity_id: candidate.lifter_id,
+        confidence_score: confidenceScore,
+        evidence
+    };
+}
+
+async function fetchLifterCollisionStats(db, conflictLifterIds) {
+    const lifterStats = new Map();
+    const ID_CHUNK_SIZE = 200;
+    const PAGE_SIZE = 1000;
+
+    for (let i = 0; i < conflictLifterIds.length; i += ID_CHUNK_SIZE) {
+        const chunk = conflictLifterIds.slice(i, i + ID_CHUNK_SIZE);
+        let offset = 0;
+        while (true) {
+            const { data: rows, error: mErr } = await db
+                .from('usaw_meet_results')
+                .select('lifter_id, date, birth_year, gender, wso, club_name')
+                .in('lifter_id', chunk)
+                .order('result_id', { ascending: true })
+                .range(offset, offset + PAGE_SIZE - 1);
+
+            if (mErr || !rows || rows.length === 0) break;
+
+            for (const r of rows) {
+                const d = r.date ? new Date(r.date) : null;
+                const year = (d && !isNaN(d.getTime())) ? d.getFullYear() : null;
+                if (!lifterStats.has(r.lifter_id)) {
+                    lifterStats.set(r.lifter_id, {
+                        minDate: r.date || null,
+                        maxDate: r.date || null,
+                        startYear: year,
+                        endYear: year,
+                        count: 0,
+                        birthYears: new Set(),
+                        genders: new Set(),
+                        wsos: new Set(),
+                        clubs: new Set()
+                    });
+                }
+                const s = lifterStats.get(r.lifter_id);
+                s.count++;
+                if (r.date) {
+                    if (!s.minDate || r.date < s.minDate) { s.minDate = r.date; s.startYear = year; }
+                    if (!s.maxDate || r.date > s.maxDate) { s.maxDate = r.date; s.endYear = year; }
+                }
+                if (r.birth_year != null) s.birthYears.add(Number(r.birth_year));
+                if (r.gender && String(r.gender).trim()) s.genders.add(String(r.gender).trim().toUpperCase());
+                if (r.wso && String(r.wso).trim() && String(r.wso).trim() !== '-') s.wsos.add(String(r.wso).trim());
+                if (r.club_name && String(r.club_name).trim() && String(r.club_name).trim() !== '-') s.clubs.add(String(r.club_name).trim());
+            }
+
+            if (rows.length < PAGE_SIZE) break;
+            offset += PAGE_SIZE;
+        }
+    }
+
+    return lifterStats;
+}
+
 async function main() {
     console.log(`============================================================`);
     console.log(`[USAW NAME CHANGE SCANNER] Dry-Run: ${isDryRun}`);
@@ -98,12 +311,13 @@ async function main() {
     console.log('1. Scanning usaw_lifters for shared membership numbers...');
     let allLifters = [];
     let page = 0;
-    const PAGE_SIZE = 10000;
+    const PAGE_SIZE = 1000;
     while (true) {
         const { data, error } = await supabase
             .from('usaw_lifters')
             .select('lifter_id, athlete_name, membership_number, internal_id')
             .not('membership_number', 'is', null)
+            .order('lifter_id', { ascending: true })
             .range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1);
         if (error || !data || data.length === 0) break;
         allLifters.push(...data);
@@ -129,28 +343,38 @@ async function main() {
 
     console.log(`   Found ${conflictGroups.length} total member collisions (duplicates, typos, and name changes).`);
 
-    // 2. Check which ones are already in admin_review_queue
+    // 2. Check which ones are already in admin_review_queue (paginated)
     console.log('2. Checking existing admin_review_queue for already staged members...');
-    const { data: existing, error: qErr } = await supabase
-        .from('admin_review_queue')
-        .select('evidence')
-        .in('category', ['name_change_merge', 'duplicate_profile', 'data_hygiene_typo']);
+    const existing = [];
+    let qPage = 0;
+    while (true) {
+        const { data: qData, error: qErr } = await supabase
+            .from('admin_review_queue')
+            .select('evidence')
+            .in('category', ['name_change_merge', 'duplicate_profile', 'data_hygiene_typo'])
+            .range(qPage * PAGE_SIZE, (qPage + 1) * PAGE_SIZE - 1);
 
-    if (qErr) {
-        console.error('❌ Error reading admin_review_queue:', qErr.message);
-        process.exit(1);
+        if (qErr) {
+            console.error('❌ Error reading admin_review_queue:', qErr.message);
+            process.exit(1);
+        }
+        if (!qData || qData.length === 0) break;
+        existing.push(...qData);
+        if (qData.length < PAGE_SIZE) break;
+        qPage++;
     }
 
     const existingMembers = new Set(
-        (existing || [])
+        existing
             .map(e => e.evidence?.membership_number)
             .filter(Boolean)
+            .map(v => String(v))
     );
 
     console.log(`   Found ${existingMembers.size} conflict groups already staged in queue.`);
 
     // 3. Filter for NEW conflict groups
-    const newConflicts = conflictGroups.filter(c => !existingMembers.has(c.membership_number));
+    const newConflicts = conflictGroups.filter(c => !existingMembers.has(String(c.membership_number)));
 
     if (newConflicts.length === 0) {
         console.log('\n✅ No new unrecorded name conflicts found. Queue is 100% up-to-date.');
@@ -159,125 +383,19 @@ async function main() {
 
     console.log(`\n🎯 Found ${newConflicts.length} NEW unrecorded collision(s) to stage!`);
 
-    // Fetch meet dates for conflict lifters to compute authentic chronological boundaries
+    // Fetch meet dates and demographic metadata for conflict lifters
     const conflictLifterIds = [];
     for (const item of newConflicts) {
         conflictLifterIds.push(...item.group.map(g => g.lifter_id));
     }
 
-    const lifterStats = new Map();
-    const ID_CHUNK_SIZE = 500;
-    for (let i = 0; i < conflictLifterIds.length; i += ID_CHUNK_SIZE) {
-        const chunk = conflictLifterIds.slice(i, i + ID_CHUNK_SIZE);
-        const { data: meetDates, error: mErr } = await supabase
-            .from('usaw_meet_results')
-            .select('lifter_id, date')
-            .in('lifter_id', chunk)
-            .not('date', 'is', null);
-
-        if (!mErr && meetDates) {
-            for (const r of meetDates) {
-                const d = r.date ? new Date(r.date) : null;
-                const year = (d && !isNaN(d.getTime())) ? d.getFullYear() : null;
-                if (!lifterStats.has(r.lifter_id)) {
-                    lifterStats.set(r.lifter_id, {
-                        minDate: r.date,
-                        maxDate: r.date,
-                        startYear: year,
-                        endYear: year,
-                        count: 0
-                    });
-                }
-                const s = lifterStats.get(r.lifter_id);
-                s.count++;
-                if (r.date < s.minDate) { s.minDate = r.date; s.startYear = year; }
-                if (r.date > s.maxDate) { s.maxDate = r.date; s.endYear = year; }
-            }
-        }
-    }
+    const lifterStats = await fetchLifterCollisionStats(supabase, conflictLifterIds);
 
     const recordsToInsert = [];
     for (const item of newConflicts) {
-        const group = item.group;
-        group.sort((a, b) => a.lifter_id - b.lifter_id);
-        const primary = group[0];
-        const pNorm = normalizeName(primary.athlete_name);
-        const candidate = group.slice(1).find(g => normalizeName(g.athlete_name) !== pNorm) || group[1];
-        const cNorm = normalizeName(candidate.athlete_name);
-
-        const pStat = lifterStats.get(primary.lifter_id) || {};
-        const cStat = lifterStats.get(candidate.lifter_id) || {};
-        const pEarlier = (pStat.minDate || '9999') <= (cStat.minDate || '9999');
-        let former = pEarlier ? primary : candidate;
-        let formerStat = pEarlier ? pStat : cStat;
-        let canonical = pEarlier ? candidate : primary;
-        let canonicalStat = pEarlier ? cStat : pStat;
-
-        let category;
-        let title;
-        let issueType;
-        let displayFormerName;
-
-        if (pNorm === cNorm) {
-            category = 'duplicate_profile';
-            title = `Duplicate Profile Records: ${canonical.athlete_name.trim()} (Member #${item.membership_number})`;
-            issueType = 'duplicate_profile';
-            displayFormerName = false;
-        } else if (
-            isDataDefectString(primary.athlete_name) ||
-            isDataDefectString(candidate.athlete_name) ||
-            isMinorClericalTypo(primary.athlete_name, candidate.athlete_name)
-        ) {
-            const pDefect = isDataDefectString(primary.athlete_name);
-            const cDefect = isDataDefectString(candidate.athlete_name);
-            if (pDefect && !cDefect) {
-                former = primary; formerStat = pStat;
-                canonical = candidate; canonicalStat = cStat;
-            } else if (cDefect && !pDefect) {
-                former = candidate; formerStat = cStat;
-                canonical = primary; canonicalStat = pStat;
-            }
-
-            category = 'data_hygiene_typo';
-            title = `Data Hygiene Correction: "${former.athlete_name.trim()}" → "${canonical.athlete_name.trim()}" (Member #${item.membership_number})`;
-            issueType = 'data_hygiene_typo';
-            displayFormerName = false;
-        } else {
-            category = 'name_change_merge';
-            title = `Name Change: "${former.athlete_name.trim()}" → "${canonical.athlete_name.trim()}" (Member #${item.membership_number})`;
-            issueType = 'name_change';
-            displayFormerName = true;
-        }
-
-        recordsToInsert.push({
-            category,
-            status: 'PENDING',
-            title,
-            primary_entity_type: 'usaw_lifters',
-            primary_entity_id: primary.lifter_id,
-            candidate_entity_type: 'usaw_lifters',
-            candidate_entity_id: candidate.lifter_id,
-            confidence_score: 95,
-            evidence: {
-                membership_number: item.membership_number,
-                primary_name: primary.athlete_name,
-                candidate_name: candidate.athlete_name,
-                internal_ids: group.map(g => g.internal_id).filter(Boolean),
-                lifter_count: group.length,
-                issue_type: issueType,
-                display_former_name: displayFormerName,
-                detected_at: new Date().toISOString(),
-                timeline: {
-                    former_name: former.athlete_name,
-                    former_start_year: formerStat.startYear || null,
-                    former_end_year: formerStat.endYear || null,
-                    canonical_name: canonical.athlete_name,
-                    canonical_start_year: canonicalStat.startYear || null,
-                    former_meet_count: formerStat.count || 0,
-                    canonical_meet_count: canonicalStat.count || 0
-                }
-            }
-        });
+        recordsToInsert.push(
+            buildMemberCollisionReviewRecord(item.membership_number, item.group, lifterStats)
+        );
     }
 
     if (isDryRun) {
@@ -295,7 +413,14 @@ async function main() {
     process.exit(0);
 }
 
-main().catch(err => {
-    console.error('Fatal error:', err);
-    process.exit(1);
-});
+if (require.main === module) {
+    main().catch(err => {
+        console.error('Fatal error:', err);
+        process.exit(1);
+    });
+}
+
+module.exports = {
+    buildMemberCollisionReviewRecord,
+    fetchLifterCollisionStats
+};
