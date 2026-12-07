@@ -2,6 +2,13 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Added] - 2026-12-07 (Eastern Standard Time)
+
+- **End-User Issue Flagging, Ticketing, & Public Record Annotations Schema (`migrations/create_issue_ticketing_and_annotations_tables.sql`, `SCHEMA.md`)**:
+  - Prepared an owner-run Structured Query Language (SQL) migration establishing `public.issue_ticket_number_seq` (starting at `1001`, generating `OWL-1001` references) and four `public` tables: `public.issue_tickets`, `public.issue_ticket_items`, `public.issue_ticket_events`, and `public.public_record_annotations`, supporting extensible lowercase source slugs (`^[a-z0-9_-]{2,32}$`), cross-source flagged items, hashed reusable lookup tokens, and future General Data Protection Regulation (GDPR) privacy requests (`ticket_type = 'privacy_request'` plus `'privacy_rectification'` and `'privacy_erasure'` item categories).
+  - Attached `BEFORE UPDATE` triggers reusing `public.update_updated_at_column()` on `public.issue_tickets` and `public.public_record_annotations`, added partial indexes for active entity/parent annotation lookups and triage pagination, and kept all four tables decoupled from `public.athlete_shard_queue` and `public.meet_shard_queue`.
+  - Applied Discretionary Access Control (DAC) table/sequence grants and Row-Level Security (RLS) policies revoking anonymous access on ticket tables while granting full `service_role` access, administrator access via `public.is_admin(auth.uid())`, and public read access exclusively to active (`is_active = true`) rows on `public.public_record_annotations`, and documented all tables in `SCHEMA.md`.
+
 ## [Added] - 2026-12-06 (Eastern Standard Time)
 
 - **Read-Only USA Weightlifting (USAW) Meet Differential Auditor (`scripts/production/audit-meet-differentials.js`, `tests/audit-meet-differentials.test.js`)**:

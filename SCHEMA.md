@@ -538,3 +538,96 @@ Factors for Clean & Jerk (Weight based only).
 | `test_source` | `text` | NOT NULL | |
 | `test_data` | `jsonb` | | |
 | `created_at` | `timestamptz` | DEFAULT now() | |
+
+---
+
+## Issue Flagging, Ticketing & Public Record Annotations
+
+Authoritative `public` schema tables and sequence for end-user issue flagging (GitHub Issue #8), future General Data Protection Regulation (GDPR) privacy requests (GitHub Issue #11), and administrator-controlled public record notices decoupled from static athlete and meet shards. Defined in `migrations/create_issue_ticketing_and_annotations_tables.sql`.
+
+- **Sequence `public.issue_ticket_number_seq`**: `bigint` sequence starting at `1001` (`INCREMENT BY 1`, `CACHE 1`), owned by `public.issue_tickets.ticket_number`, generating formatted ticket references (`'OWL-' || nextval('public.issue_ticket_number_seq'::regclass)::text`).
+- **Access Control**: Row-Level Security (RLS) is enabled on all four tables. Discretionary Access Control (DAC) grants revoke all privileges from `PUBLIC` and `anon` on `issue_tickets`, `issue_ticket_items`, `issue_ticket_events`, and `issue_ticket_number_seq`; `service_role` has full access and `authenticated` access is restricted via `public.is_admin(auth.uid())`. On `public_record_annotations`, `anon` and non-administrator `authenticated` roles may `SELECT` only rows where `is_active = true`, while `service_role` and administrators via `public.is_admin(auth.uid())` have full access.
+
+### `issue_tickets`
+
+Primary ticket header table (one row per submission). Maintains `updated_at` via `BEFORE UPDATE` trigger `trigger_update_issue_tickets_updated_at` calling `public.update_updated_at_column()`.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `id` | `uuid` | **Primary Key (PK)**, DEFAULT `gen_random_uuid()` | Universally Unique Identifier (UUID) primary key |
+| `ticket_number` | `text` | NOT NULL, UNIQUE, DEFAULT `'OWL-' \|\| nextval('public.issue_ticket_number_seq'::regclass)::text` | Human-readable reference number (for example, `OWL-1001`) |
+| `lookup_token_hash` | `text` | NOT NULL, UNIQUE, CHECK `length(btrim(lookup_token_hash)) >= 32` | Cryptographic hash (never plaintext) of the generated-once reusable tracking code |
+| `ticket_type` | `text` | NOT NULL, DEFAULT `'data_correction'`, CHECK `IN ('data_correction', 'privacy_request')` | Discriminator separating data-correction reports from future General Data Protection Regulation (GDPR) privacy requests |
+| `status` | `text` | NOT NULL, DEFAULT `'open'`, CHECK `IN ('open', 'under_review', 'needs_info', 'resolved', 'verified_no_change')` | Ticket lifecycle state |
+| `page_data_source` | `text` | NOT NULL, CHECK `~ '^[a-z0-9_-]{2,32}$'` | Lowercase source slug (for example, `'usaw'`, `'iwf'`, `'owlcms'`) |
+| `page_entity_type` | `text` | NOT NULL, CHECK `IN ('athlete', 'meet')` | Entity type of the page where the ticket originated |
+| `page_entity_id` | `text` | NOT NULL, CHECK `btrim(page_entity_id) <> ''` | Canonical entity identifier of the originating athlete or meet page |
+| `page_url` | `text` | NOT NULL, CHECK `btrim(page_url) <> ''` | Relative Uniform Resource Locator (URL) path (for example, `/athlete/12345`) |
+| `page_title_snapshot` | `text` | | Display title captured at submission time |
+| `summary_notes` | `text` | | Overall narrative provided by the submitter |
+| `reference_url` | `text` | | Optional official federation source Uniform Resource Locator (URL) |
+| `submitted_by_user_id` | `uuid` | **Foreign Key (FK)** → `auth.users(id) ON DELETE SET NULL` | Authenticated submitter user identifier (nullable for anonymous submissions) |
+| `submitted_by_role` | `text` | | Role snapshot at submission time (for example, `'admin'`, `'default'`, `'anonymous'`) |
+| `admin_internal_notes` | `text` | | Strictly administrator-only triage notes; never exposed to reporters or public routes |
+| `public_resolution_note` | `text` | | Resolution summary visible to the submitter |
+| `resolved_by_user_id` | `uuid` | **FK** → `auth.users(id) ON DELETE SET NULL` | Administrator who resolved the ticket |
+| `resolved_at` | `timestamptz` | | Resolution timestamp |
+| `created_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | Creation timestamp |
+| `updated_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | Auto-maintained update timestamp |
+
+### `issue_ticket_items`
+
+Child rows representing each flagged profile, metadata field, or cross-source competition result bundled into a single ticket.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `id` | `uuid` | **PK**, DEFAULT `gen_random_uuid()` | Universally Unique Identifier (UUID) primary key |
+| `ticket_id` | `uuid` | NOT NULL, **FK** → `public.issue_tickets(id) ON DELETE CASCADE` | Parent ticket reference |
+| `target_data_source` | `text` | NOT NULL, CHECK `~ '^[a-z0-9_-]{2,32}$'` | Lowercase source slug for the specific flagged target |
+| `target_entity_type` | `text` | NOT NULL, CHECK `IN ('athlete_profile', 'athlete_name', 'athlete_metadata', 'meet_metadata', 'competition_result', 'missing_result')` | Target classification |
+| `target_entity_id` | `text` | CHECK `IS NULL OR btrim(target_entity_id) <> ''` | Canonical target identifier (nullable for `missing_result`) |
+| `issue_category` | `text` | NOT NULL, CHECK `IN ('incorrect_result_data', 'combined_same_name_athletes', 'split_athlete_profiles', 'name_spelling', 'missing_results', 'duplicate_result', 'privacy_rectification', 'privacy_erasure', 'other')` | Issue category including future General Data Protection Regulation (GDPR) categories |
+| `item_notes` | `text` | | Item-specific explanation or suggested correction |
+| `target_snapshot` | `jsonb` | NOT NULL, DEFAULT `'{}'::jsonb`, CHECK `jsonb_typeof(target_snapshot) = 'object'` | Immutable JavaScript Object Notation Binary (JSONB) snapshot of displayed fields at flag time |
+| `related_entities` | `jsonb` | NOT NULL, DEFAULT `'[]'::jsonb`, CHECK `jsonb_typeof(related_entities) = 'array'` | JavaScript Object Notation Binary (JSONB) array of Omnisearch-selected associated profiles or meets |
+| `created_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | Creation timestamp |
+
+### `issue_ticket_events`
+
+Append-only status and audit timeline table supporting reporter tracking timelines and future General Data Protection Regulation (GDPR) compliance logging. Enforces `chk_issue_ticket_events_internal_never_public` (`event_type <> 'internal_note_added' OR is_public = false`).
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `id` | `uuid` | **PK**, DEFAULT `gen_random_uuid()` | Universally Unique Identifier (UUID) primary key |
+| `ticket_id` | `uuid` | NOT NULL, **FK** → `public.issue_tickets(id) ON DELETE CASCADE` | Parent ticket reference |
+| `event_type` | `text` | NOT NULL, CHECK `IN ('submitted', 'status_changed', 'resolution_posted', 'annotation_published', 'annotation_removed', 'internal_note_added')` | Event classification |
+| `from_status` | `text` | CHECK `IS NULL OR IN ('open', 'under_review', 'needs_info', 'resolved', 'verified_no_change')` | Prior ticket status |
+| `to_status` | `text` | CHECK `IS NULL OR IN ('open', 'under_review', 'needs_info', 'resolved', 'verified_no_change')` | New ticket status |
+| `public_message` | `text` | | Message shown in reporter timeline when `is_public = true` |
+| `is_public` | `boolean` | NOT NULL, DEFAULT `false` | Whether the event is visible to the reporter |
+| `actor_user_id` | `uuid` | **FK** → `auth.users(id) ON DELETE SET NULL` | Acting user identifier |
+| `actor_role` | `text` | | Role snapshot of the actor |
+| `created_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | Event timestamp |
+
+### `public_record_annotations`
+
+Administrator-controlled public notices and `"Under Review"` indicators dynamically overlaid on Athlete and Meet pages without triggering static shard rebuilds. Enforces `chk_public_record_annotations_parent_tuple` (all three `parent_*` columns either null or populated together) and maintains `updated_at` via `trigger_update_public_record_annotations_updated_at` calling `public.update_updated_at_column()`.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `id` | `uuid` | **PK**, DEFAULT `gen_random_uuid()` | Universally Unique Identifier (UUID) primary key |
+| `ticket_id` | `uuid` | **FK** → `public.issue_tickets(id) ON DELETE SET NULL` | Optional originating ticket reference |
+| `data_source` | `text` | NOT NULL, CHECK `~ '^[a-z0-9_-]{2,32}$'` | Lowercase source slug of the annotated entity |
+| `entity_type` | `text` | NOT NULL, CHECK `IN ('athlete', 'meet', 'competition_result')` | Annotated entity type |
+| `entity_id` | `text` | NOT NULL, CHECK `btrim(entity_id) <> ''` | Canonical identifier of the annotated athlete, meet, or competition result |
+| `parent_data_source` | `text` | CHECK `IS NULL OR ~ '^[a-z0-9_-]{2,32}$'` | Optional parent page source slug (for example, meet source for single-query large meet lookups) |
+| `parent_entity_type` | `text` | CHECK `IS NULL OR IN ('athlete', 'meet')` | Optional parent page entity type |
+| `parent_entity_id` | `text` | CHECK `IS NULL OR btrim(parent_entity_id) <> ''` | Optional parent page canonical entity identifier |
+| `annotation_type` | `text` | NOT NULL, CHECK `IN ('under_review', 'result_omitted', 'result_corrected', 'notice')` | Notice classification |
+| `display_scope` | `text` | NOT NULL, DEFAULT `'inline'`, CHECK `IN ('inline', 'page_banner')` | Placement scope on target pages |
+| `public_message` | `text` | NOT NULL, CHECK `btrim(public_message) <> ''` | Plain-language notice displayed to visitors |
+| `is_active` | `boolean` | NOT NULL, DEFAULT `true` | Controls public visibility |
+| `created_by_user_id` | `uuid` | **FK** → `auth.users(id) ON DELETE SET NULL` | Administrator who published the annotation |
+| `created_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | Creation timestamp |
+| `updated_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | Auto-maintained update timestamp |
+| `deactivated_at` | `timestamptz` | | Timestamp when the annotation was deactivated |
