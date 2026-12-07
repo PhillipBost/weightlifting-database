@@ -509,6 +509,25 @@ async function findOrCreateLifter(lifterName, additionalData = {}) {
 
     console.log(`  🔍 Looking for lifter: "${cleanName}"`);
 
+    const normalizeNameCmp = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const cleanNameNorm = normalizeNameCmp(cleanName);
+
+    // Priority 1: Match by Sport80 internal_id first when provided
+    if (additionalData.internal_id) {
+        const { data: internalIdLifters, error: internalErr } = await supabase
+            .from('usaw_lifters')
+            .select('lifter_id, athlete_name, internal_id')
+            .eq('internal_id', additionalData.internal_id);
+
+        if (!internalErr && internalIdLifters && internalIdLifters.length > 0) {
+            const nameMatch = internalIdLifters.find(l => normalizeNameCmp(l.athlete_name) === cleanNameNorm);
+            if (nameMatch) {
+                console.log(`  ✅ Found exact match by internal_id ${additionalData.internal_id}: ${cleanName} (ID: ${nameMatch.lifter_id})`);
+                return nameMatch;
+            }
+        }
+    }
+
     // Find ALL existing lifters by name (matching both single-space and legacy double-space variants case-insensitively)
     const doubleSpacedName = cleanName.replace(/ /g, '  ');
     const nameFilters = doubleSpacedName !== cleanName
@@ -573,6 +592,14 @@ async function findOrCreateLifter(lifterName, additionalData = {}) {
         const existingLifter = existingLifters[0];
         console.log(`  ✅ Found 1 existing lifter: ${cleanName} (ID: ${lifterIds[0]})`);
 
+        // Sport80 member pages omit total = 0 bomb-outs; skip futile Tier 2 lookup and reuse existing lifter
+        const hasExpectedTotal = additionalData.expectedTotal !== undefined && additionalData.expectedTotal !== null && String(additionalData.expectedTotal).trim() !== '';
+        const expectedTotalNum = hasExpectedTotal ? parseFloat(additionalData.expectedTotal) : null;
+        if (hasExpectedTotal && (!Number.isFinite(expectedTotalNum) || expectedTotalNum <= 0)) {
+            console.log(`  ℹ️ Zero/missing total for "${cleanName}" (ID: ${existingLifter.lifter_id}); skipping Tier 2 member-page verification and reusing single existing lifter`);
+            return existingLifter;
+        }
+
         // If we have a target meet, verify participation using Tier 2
         if (additionalData.targetMeetId) {
             const verifiedLifterId = await runSport80MemberUrlVerification(cleanName, lifterIds, additionalData.targetMeetId, additionalData.eventDate);
@@ -582,45 +609,10 @@ async function findOrCreateLifter(lifterName, additionalData = {}) {
                 console.log(`  ✅ Verified lifter: ${cleanName} (ID: ${verifiedLifterId})`);
                 return verifiedLifter;
             } else {
-                // Verification failed - create new lifter as fallback
-                console.log(`  ⚠️ Could not verify lifter ${cleanName} - creating new record`);
-
-                if (process.env.DRY_RUN === 'true') {
-                    console.log(`  [DRY RUN] Would create fallback lifter: ${cleanName}`);
-                    return { lifter_id: 'DRY_RUN_FALLBACK_ID', athlete_name: cleanName };
-                }
-
-                const { data: newLifter, error: createError } = await supabase
-                    .from('usaw_lifters')
-                    .insert({
-                        athlete_name: cleanName,
-                        membership_number: additionalData.membership_number || null,
-                        internal_id: additionalData.internal_id || null
-                    })
-                    .select()
-                    .single();
-
-                if (createError) {
-                    throw new Error(`Error creating fallback lifter: ${createError.message}`);
-                }
-
-                console.log(`  ➕ Created fallback lifter: ${cleanName} (ID: ${newLifter.lifter_id})`);
-
-                // Enqueue newly created USAW lifter for evaluation against peer federations
-                if (newLifter && newLifter.lifter_id) {
-                    try {
-                        await enqueueAthleteEvaluations(
-                            supabase,
-                            CORE_FEDERATION_UUIDS.USAW,
-                            newLifter.lifter_id,
-                            [CORE_FEDERATION_UUIDS.IWF, CORE_FEDERATION_UUIDS.OWLCMS]
-                        );
-                    } catch (enqueueErr) {
-                        console.warn(`  ⚠️ Non-fatal evaluation enqueue error: ${enqueueErr.message}`);
-                    }
-                }
-
-                return newLifter;
+                // Aligned with database-importer-custom.js verification_soft_fail:
+                // Reuse the single existing same-name lifter instead of spawning an unlinked duplicate orphan row
+                console.log(`  ⚠️ Tier 2 verification failed for single candidate "${cleanName}" (ID: ${existingLifter.lifter_id}) — reusing existing lifter instead of creating duplicate orphan`);
+                return existingLifter;
             }
         }
 
@@ -789,6 +781,7 @@ async function processMeetCsvFile(csvFilePath, meetId, meetName) {
                     eventDate: row.Date?.trim() || null,
                     ageCategory: row['Age Category']?.trim() || null,
                     weightClass: row['Weight Class']?.trim() || null,
+                    expectedTotal: row.Total?.toString().trim() ?? null,
                     membership_number: row['Membership Number']?.trim() || null,
                     internal_id: row['Internal_ID'] ? parseInt(row['Internal_ID']) : null
                 });

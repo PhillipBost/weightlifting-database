@@ -482,10 +482,87 @@ async function fetchMeetResultsFromDb(db, meetId) {
     return out;
 }
 
+function buildDuplicateReviewPayload(meetRecord, extraRow) {
+    if (!extraRow || !extraRow.duplicate_of_result) return null;
+    if (Number(extraRow.lifter_id) === Number(extraRow.duplicate_of_result.lifter_id)) return null;
+
+    const dup = extraRow.duplicate_of_result;
+    const memDisplay = dup.membership_number || extraRow.membership_number || 'N/A';
+    const internalIds = [dup.internal_id, extraRow.internal_id].filter(v => v !== null && v !== undefined);
+
+    return {
+        category: 'duplicate_profile',
+        status: 'PENDING',
+        title: `Duplicate Profile Records: ${extraRow.lifter_name} (Member #${memDisplay})`,
+        primary_entity_type: 'usaw_lifters',
+        primary_entity_id: extraRow.lifter_id,
+        candidate_entity_type: 'usaw_lifters',
+        candidate_entity_id: dup.lifter_id,
+        confidence_score: 90,
+        evidence: {
+            source: 'meet_differential_auditor',
+            issue_type: 'duplicate_profile',
+            display_former_name: false,
+            primary_name: extraRow.lifter_name,
+            candidate_name: extraRow.lifter_name,
+            membership_number: dup.membership_number ?? extraRow.membership_number ?? null,
+            internal_ids: internalIds,
+            meet_id: meetRecord.meet_id,
+            meet_name: meetRecord.meet_name,
+            meet_date: meetRecord.date,
+            sport80_url: meetRecord.sport80_url,
+            extra_result_id: extraRow.result_id,
+            verified_result_id: dup.result_id,
+            scorecard: {
+                weight_class: extraRow.weight_class,
+                best_snatch: extraRow.best_snatch,
+                best_cj: extraRow.best_cj,
+                total: extraRow.total
+            },
+            note: `Exact duplicate scorecard detected on Meet #${meetRecord.meet_id} (${meetRecord.meet_name}): unverified result_id=${extraRow.result_id} (lifter_id=${extraRow.lifter_id}) duplicates verified result_id=${dup.result_id} (lifter_id=${dup.lifter_id}).`,
+            detected_at: new Date().toISOString()
+        }
+    };
+}
+
+async function stageOrphanDuplicateForReview(db, meetRecord, extraRow) {
+    const payload = buildDuplicateReviewPayload(meetRecord, extraRow);
+    if (!payload) return { action: 'not_eligible' };
+
+    const pId = payload.primary_entity_id;
+    const cId = payload.candidate_entity_id;
+
+    const { data: existing, error: checkErr } = await db
+        .from('admin_review_queue')
+        .select('id')
+        .eq('category', 'duplicate_profile')
+        .eq('status', 'PENDING')
+        .or(`and(primary_entity_id.eq.${pId},candidate_entity_id.eq.${cId}),and(primary_entity_id.eq.${cId},candidate_entity_id.eq.${pId})`);
+
+    if (checkErr) {
+        throw new Error(`Failed to check existing admin_review_queue tickets: ${checkErr.message}`);
+    }
+    if (existing && existing.length > 0) {
+        return { action: 'skipped_existing', ticket_id: existing[0].id };
+    }
+
+    const { data: inserted, error: insErr } = await db
+        .from('admin_review_queue')
+        .insert(payload)
+        .select('id')
+        .single();
+
+    if (insErr) {
+        throw new Error(`Failed to stage admin_review_queue ticket: ${insErr.message}`);
+    }
+
+    return { action: 'staged', ticket_id: inserted?.id || null };
+}
+
 async function main() {
     const startTime = Date.now();
     const args = minimist(process.argv.slice(2), {
-        boolean: ['all', 'counts-only', 'only-mismatches', 'verbose'],
+        boolean: ['all', 'counts-only', 'only-mismatches', 'stage-review', 'verbose'],
         string: ['meet-ids', 'year', 'start-date', 'end-date'],
         alias: { v: 'verbose' },
         default: { delay: 500 }
@@ -502,6 +579,7 @@ async function main() {
     const offset = args.offset ? parseInt(args.offset, 10) : 0;
     const countsOnly = args['counts-only'] === true;
     const onlyMismatches = args['only-mismatches'] === true;
+    const stageReview = args['stage-review'] === true;
     const delayMs = Math.max(0, parseInt(args.delay, 10) || 500);
     const isVerbose = args.verbose === true;
 
@@ -519,8 +597,8 @@ async function main() {
     const supabase = createClient(supabaseUrl, supabaseKey);
 
     console.log('================================================================');
-    console.log('[MEET DIFFERENTIAL AUDITOR] Read-Only Scan');
-    console.log(`  Scope: meetIds=${meetIds ? meetIds.join(',') : 'none'} | startDate=${startDate || 'any'} | endDate=${endDate || 'any'} | all=${scanAll} | limit=${limit || 'none'} | countsOnly=${countsOnly}`);
+    console.log(`[MEET DIFFERENTIAL AUDITOR] ${stageReview ? 'Audit + Stage Orphan Duplicates to Review Queue' : 'Read-Only Scan'}`);
+    console.log(`  Scope: meetIds=${meetIds ? meetIds.join(',') : 'none'} | startDate=${startDate || 'any'} | endDate=${endDate || 'any'} | all=${scanAll} | limit=${limit || 'none'} | countsOnly=${countsOnly} | stageReview=${stageReview}`);
     console.log('================================================================\n');
 
     const candidateMeets = await fetchCandidateMeets(supabase, { meetIds, startDate, endDate, limit, offset });
@@ -528,13 +606,15 @@ async function main() {
 
     const summary = {
         version: AUDITOR_VERSION,
-        scope: { meetIds, year, startDate, endDate, all: scanAll, limit, offset, countsOnly, onlyMismatches },
+        scope: { meetIds, year, startDate, endDate, all: scanAll, limit, offset, countsOnly, onlyMismatches, stageReview },
         meetsScanned: 0,
         matched: 0,
         missingInDbCount: 0,
         extraInDbCount: 0,
         bothMissingAndExtraCount: 0,
         sport80DuplicatesOnlyCount: 0,
+        stagedForReview: 0,
+        stagedSkippedExisting: 0,
         scrapeErrors: 0,
         durationMs: 0,
         meets: []
@@ -643,6 +723,19 @@ async function main() {
                         ? ` [duplicate of result_id=${e.duplicate_of_result.result_id}, lifter_id=${e.duplicate_of_result.lifter_id}, internal_id=${e.duplicate_of_result.internal_id ?? 'null'}]`
                         : '';
                     console.log(`      ➖ EXTRA IN DB:   result_id=${e.result_id}, lifter_id=${e.lifter_id} (internal_id=${e.internal_id ?? 'null'}, mem=${e.membership_number ?? 'null'}), ${e.lifter_name} (${e.weight_class || 'n/a'}, Sn=${e.best_snatch}, CJ=${e.best_cj}, Tot=${e.total})${dupNote}`);
+
+                    if (stageReview && e.duplicate_of_result) {
+                        const stageOutcome = await stageOrphanDuplicateForReview(supabase, record, e);
+                        if (stageOutcome.action === 'staged') {
+                            summary.stagedForReview++;
+                            e.staged_ticket_id = stageOutcome.ticket_id;
+                            console.log(`         📋 Staged duplicate_profile review ticket #${stageOutcome.ticket_id} (${e.lifter_id} -> ${e.duplicate_of_result.lifter_id})`);
+                        } else if (stageOutcome.action === 'skipped_existing') {
+                            summary.stagedSkippedExisting++;
+                            e.staged_ticket_id = stageOutcome.ticket_id;
+                            console.log(`         ⏭️ Existing PENDING duplicate_profile ticket #${stageOutcome.ticket_id} already covers (${e.lifter_id}, ${e.duplicate_of_result.lifter_id})`);
+                        }
+                    }
                 }
                 for (const dup of diffResult.sport80_duplicate_rows) {
                     console.log(`      🔁 SPORT80 DUP:   ${dup.lifter_name} (${dup.weight_class || 'n/a'}, Tot=${dup.total})`);
@@ -689,5 +782,6 @@ module.exports = {
     parseSport80PaginationTotal,
     normalizeWeightClass,
     diffMeetRows,
-    classifyMeetStatus
+    classifyMeetStatus,
+    buildDuplicateReviewPayload
 };
