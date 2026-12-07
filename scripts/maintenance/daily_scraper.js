@@ -130,6 +130,19 @@ async function main() {
             console.warn(`⚠️ Warning: Name change scan encountered an issue: ${nameChangeErr.message}`);
         }
 
+        // Step 9: Auto-consolidate Bucket A empty orphans and clean/re-point stale duplicate_profile tickets
+        console.log('\n🧹 Step 9: Auto-consolidating Bucket A empty orphans and stale duplicate_profile tickets...');
+        try {
+            await runScript('scripts/production/consolidate-duplicate-profiles.js', [
+                '--live',
+                '--bucket=A',
+                '--include-stale',
+                '--repoint-stale'
+            ]);
+        } catch (dupConsolidateErr) {
+            console.warn(`⚠️ Warning: Duplicate profile consolidation encountered an issue: ${dupConsolidateErr.message}`);
+        }
+
         console.log('\n🎉 Daily scraping and import completed successfully!');
 
         console.log(`🕐 End time: ${new Date().toLocaleString()}`);
