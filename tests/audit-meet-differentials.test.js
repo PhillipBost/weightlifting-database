@@ -64,4 +64,31 @@ describe('audit-meet-differentials pure diff logic', () => {
         expect(diff.sport80_duplicate_rows).toHaveLength(1);
         expect(classifyMeetStatus(1, 2, diff)).toBe('SPORT80_DUPLICATES_ONLY');
     });
+
+    test('anchors Sport80 match to verified profile so extra_in_db flags unverified orphan and links duplicate_of_result', () => {
+        const dbRows = [
+            // Unverified orphan appears FIRST with lower result_id (Evan Miller regression)
+            { result_id: 450023, lifter_id: 204224, lifter_name: 'Evan Miller', weight_class: '79kg', best_snatch: 0, best_cj: 67, total: 0, usaw_lifters: { internal_id: null, membership_number: null } },
+            { result_id: 450133, lifter_id: 48827, lifter_name: 'Evan Miller', weight_class: '79kg', best_snatch: 0, best_cj: 67, total: 0, usaw_lifters: { internal_id: 49532, membership_number: 1054478 } }
+        ];
+        const s80Rows = [
+            { lifter_name: 'Evan Miller', weight_class: '79kg', best_snatch: 0, best_cj: 67, total: 0 }
+        ];
+
+        const diff = diffMeetRows(dbRows, s80Rows);
+        expect(diff.missing_from_db).toHaveLength(0);
+        expect(diff.extra_in_db).toHaveLength(1);
+        expect(diff.extra_in_db[0]).toMatchObject({
+            result_id: 450023,
+            lifter_id: 204224,
+            internal_id: null,
+            membership_number: null,
+            duplicate_of_result: {
+                result_id: 450133,
+                lifter_id: 48827,
+                internal_id: 49532,
+                membership_number: 1054478
+            }
+        });
+    });
 });

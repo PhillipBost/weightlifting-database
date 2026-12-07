@@ -61,20 +61,54 @@ function parseSport80PaginationTotal(paginationText, fallbackRowCount = 0) {
     return Number.isFinite(fallbackRowCount) ? fallbackRowCount : 0;
 }
 
+function hasNonEmptyValue(v) {
+    return v !== null && v !== undefined && String(v).trim() !== '';
+}
+
+function getLifterMeta(row) {
+    const joined = Array.isArray(row.usaw_lifters) ? row.usaw_lifters[0] : row.usaw_lifters;
+    const internalId = row.internal_id ?? joined?.internal_id ?? null;
+    const membershipNumber = row.membership_number ?? joined?.membership_number ?? null;
+    return {
+        internal_id: hasNonEmptyValue(internalId) ? Number(internalId) : null,
+        membership_number: hasNonEmptyValue(membershipNumber) ? membershipNumber : null
+    };
+}
+
 /**
  * Pure-logic row-level differential between DB usaw_meet_results rows and scraped Sport80 rows.
+ * Prefers matching Sport80-verified DB profiles (internal_id, membership_number) first so
+ * exact-duplicate extra rows always point at the unverified orphan profile.
  */
 function diffMeetRows(dbRows = [], sport80Rows = []) {
-    const dbNorm = dbRows.map((r, idx) => ({
-        idx,
-        raw: r,
-        name: normalizeName(r.lifter_name),
-        wc: normalizeWeightClass(r.weight_class),
-        total: parseNumeric(r.total),
-        snatch: parseNumeric(r.best_snatch),
-        cj: parseNumeric(r.best_cj),
-        matched: false
-    }));
+    const dbNorm = dbRows.map((r, idx) => {
+        const meta = getLifterMeta(r);
+        return {
+            idx,
+            raw: r,
+            internal_id: meta.internal_id,
+            membership_number: meta.membership_number,
+            name: normalizeName(r.lifter_name),
+            wc: normalizeWeightClass(r.weight_class),
+            total: parseNumeric(r.total),
+            snatch: parseNumeric(r.best_snatch),
+            cj: parseNumeric(r.best_cj),
+            matched: false
+        };
+    });
+
+    // Sort verified profiles ahead of unverified orphans so Sport80 matches anchor to the verified row
+    dbNorm.sort((a, b) => {
+        const aInt = a.internal_id !== null ? 1 : 0;
+        const bInt = b.internal_id !== null ? 1 : 0;
+        if (aInt !== bInt) return bInt - aInt;
+
+        const aMem = a.membership_number !== null ? 1 : 0;
+        const bMem = b.membership_number !== null ? 1 : 0;
+        if (aMem !== bMem) return bMem - aMem;
+
+        return Number(a.raw.lifter_id || 0) - Number(b.raw.lifter_id || 0);
+    });
 
     const s80Norm = sport80Rows.map((r, idx) => ({
         idx,
@@ -88,6 +122,7 @@ function diffMeetRows(dbRows = [], sport80Rows = []) {
     }));
 
     const matchedKeys = new Set();
+    const matchedDbByKey = new Map();
     const scorecardMismatches = [];
 
     function runMatchPass(predicate, recordScorecardDiff = false) {
@@ -97,7 +132,11 @@ function diffMeetRows(dbRows = [], sport80Rows = []) {
             if (found) {
                 s.matched = true;
                 found.matched = true;
-                matchedKeys.add(`${s.name}|${s.wc}|${s.total}`);
+                const key = `${s.name}|${s.wc}|${s.total}`;
+                matchedKeys.add(key);
+                if (!matchedDbByKey.has(key)) {
+                    matchedDbByKey.set(key, found);
+                }
                 if (recordScorecardDiff && (found.total !== s.total || found.snatch !== s.snatch || found.cj !== s.cj)) {
                     scorecardMismatches.push({
                         result_id: found.raw.result_id,
@@ -145,18 +184,29 @@ function diffMeetRows(dbRows = [], sport80Rows = []) {
 
     const extraInDb = dbNorm
         .filter(d => !d.matched)
-        .map(d => ({
-            result_id: d.raw.result_id,
-            lifter_id: d.raw.lifter_id,
-            lifter_name: d.raw.lifter_name,
-            age_category: d.raw.age_category || null,
-            weight_class: d.raw.weight_class || null,
-            body_weight_kg: d.raw.body_weight_kg ?? null,
-            best_snatch: d.raw.best_snatch ?? null,
-            best_cj: d.raw.best_cj ?? null,
-            total: d.raw.total ?? null,
-            date: d.raw.date || null
-        }));
+        .map(d => {
+            const dupMatch = matchedDbByKey.get(`${d.name}|${d.wc}|${d.total}`) || null;
+            return {
+                result_id: d.raw.result_id,
+                lifter_id: d.raw.lifter_id,
+                internal_id: d.internal_id,
+                membership_number: d.membership_number,
+                lifter_name: d.raw.lifter_name,
+                age_category: d.raw.age_category || null,
+                weight_class: d.raw.weight_class || null,
+                body_weight_kg: d.raw.body_weight_kg ?? null,
+                best_snatch: d.raw.best_snatch ?? null,
+                best_cj: d.raw.best_cj ?? null,
+                total: d.raw.total ?? null,
+                date: d.raw.date || null,
+                duplicate_of_result: dupMatch ? {
+                    result_id: dupMatch.raw.result_id,
+                    lifter_id: dupMatch.raw.lifter_id,
+                    internal_id: dupMatch.internal_id,
+                    membership_number: dupMatch.membership_number
+                } : null
+            };
+        });
 
     return {
         missing_from_db: missingFromDb,
@@ -419,7 +469,7 @@ async function fetchMeetResultsFromDb(db, meetId) {
     while (true) {
         const { data, error } = await db
             .from('usaw_meet_results')
-            .select('result_id, lifter_id, lifter_name, age_category, weight_class, body_weight_kg, best_snatch, best_cj, total, date')
+            .select('result_id, lifter_id, lifter_name, age_category, weight_class, body_weight_kg, best_snatch, best_cj, total, date, usaw_lifters (internal_id, membership_number)')
             .eq('meet_id', meetId)
             .order('result_id', { ascending: true })
             .range(offset, offset + PAGE - 1);
@@ -589,7 +639,10 @@ async function main() {
                     console.log(`      ➕ MISSING IN DB: ${m.lifter_name} (${m.weight_class || 'n/a'}, Sn=${m.best_snatch}, CJ=${m.best_cj}, Tot=${m.total})`);
                 }
                 for (const e of diffResult.extra_in_db) {
-                    console.log(`      ➖ EXTRA IN DB:   result_id=${e.result_id}, lifter_id=${e.lifter_id}, ${e.lifter_name} (${e.weight_class || 'n/a'}, Sn=${e.best_snatch}, CJ=${e.best_cj}, Tot=${e.total})`);
+                    const dupNote = e.duplicate_of_result
+                        ? ` [duplicate of result_id=${e.duplicate_of_result.result_id}, lifter_id=${e.duplicate_of_result.lifter_id}, internal_id=${e.duplicate_of_result.internal_id ?? 'null'}]`
+                        : '';
+                    console.log(`      ➖ EXTRA IN DB:   result_id=${e.result_id}, lifter_id=${e.lifter_id} (internal_id=${e.internal_id ?? 'null'}, mem=${e.membership_number ?? 'null'}), ${e.lifter_name} (${e.weight_class || 'n/a'}, Sn=${e.best_snatch}, CJ=${e.best_cj}, Tot=${e.total})${dupNote}`);
                 }
                 for (const dup of diffResult.sport80_duplicate_rows) {
                     console.log(`      🔁 SPORT80 DUP:   ${dup.lifter_name} (${dup.weight_class || 'n/a'}, Tot=${dup.total})`);
