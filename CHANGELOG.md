@@ -4,6 +4,10 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Added] - 2026-12-06 (Eastern Standard Time)
 
+- **Read-Only USA Weightlifting (USAW) Meet Differential Auditor (`scripts/production/audit-meet-differentials.js`, `tests/audit-meet-differentials.test.js`)**:
+  - Added a strictly read-only, shared-browser differential scanner comparing `public.usaw_meet_results` against live Sport80 meet results pages (`https://usaweightlifting.sport80.com/public/rankings/results/<meet_internal_id>`) across `--meet-ids`, `--year`, `--start-date`/`--end-date`, or paginated `--all` scopes (with `--limit`, `--offset`, `--counts-only`, and `--only-mismatches`).
+  - Performs fast pagination count checks first, then paginates mismatched meets to emit exact row-level `missing_from_db`, `extra_in_db`, `sport80_duplicate_rows`, and `scorecard_mismatches` arrays inside a single-line `__MEET_DIFF_SUMMARY_JSON__:` payload for Admin User Interface (UI) integration, with Jest unit test coverage in `tests/audit-meet-differentials.test.js`.
+
 - **Programmatic `duplicate_profile` Triage & Sport80-Verified Consolidation (`scripts/production/consolidate-duplicate-profiles.js`, `scripts/production/scan-usaw-name-changes.js`, `tests/consolidate-duplicate-profiles.test.js`)**:
   - Added `scripts/production/consolidate-duplicate-profiles.js` (default-safe `--dry-run`, explicit `--live`, `--bucket=all|A|B`, `--include-stale`) to triage and consolidate `PENDING` `category = 'duplicate_profile'` tickets in `public.admin_review_queue`.
   - Auto-consolidates **Bucket A** (empty zero-result orphan profiles sharing normalized name and `membership_number` with no `internal_id` conflict) and closes clean stale tickets (`--include-stale`) where one `lifter_id` was already removed and a single survivor remains.
