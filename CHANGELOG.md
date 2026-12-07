@@ -2,6 +2,15 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Added] - 2026-12-06 (Eastern Standard Time)
+
+- **Programmatic `duplicate_profile` Triage & Sport80-Verified Consolidation (`scripts/production/consolidate-duplicate-profiles.js`, `scripts/production/scan-usaw-name-changes.js`, `tests/consolidate-duplicate-profiles.test.js`)**:
+  - Added `scripts/production/consolidate-duplicate-profiles.js` (default-safe `--dry-run`, explicit `--live`, `--bucket=all|A|B`, `--include-stale`) to triage and consolidate `PENDING` `category = 'duplicate_profile'` tickets in `public.admin_review_queue`.
+  - Auto-consolidates **Bucket A** (empty zero-result orphan profiles sharing normalized name and `membership_number` with no `internal_id` conflict) and closes clean stale tickets (`--include-stale`) where one `lifter_id` was already removed and a single survivor remains.
+  - Enforces mandatory live Sport80 member-page verification for **Bucket B** (both `usaw_lifters` rows hold `usaw_meet_results`), comparing Sport80 history directly against every scorecard on both OwlAnalytics profiles before merging, while blocking any `total = 0` vs. `total > 0` or differing non-zero `(meet_id, weight_class)` collision and all **Bucket C** conflicts for manual review.
+  - Preserves Sport80 `internal_id`, normalizes single-spaced `athlete_name`, migrates `public.athlete_aliases`, records Admin User Interface (UI)-compatible `evidence.merge_backup` and `evidence.sport80_verification`, marks resolved tickets `status = 'RESOLVED'`, and enqueues affected `public.athlete_shard_queue` and `public.meet_shard_queue` refreshes.
+  - Updated `buildMemberCollisionReviewRecord()` in `scripts/production/scan-usaw-name-changes.js` with `compareCanonicalSurvivorPriority()` so future `duplicate_profile` tickets always stage the stronger profile (`internal_id` -> higher `usaw_meet_results` count -> lower `lifter_id`) as `candidate_entity_id`, with Jest unit test coverage in `tests/consolidate-duplicate-profiles.test.js`.
+
 ## [Fixed] - 2026-12-04 (Eastern Standard Time)
 
 - **USA Weightlifting (USAW) Meet Re-Import Structured Summary Counters & Expanded `--dry-run` Preview (`scripts/meet-re-import/lib/smart-importer.js`, `scripts/meet-re-import/lib/detailed-orchestrator.js`, `scripts/unified-scraper/lib/engines/reimport-engine.js`)**:

@@ -110,12 +110,46 @@ function summarizeLifterStats(stat) {
     };
 }
 
+function hasInternalId(lifter) {
+    return lifter?.internal_id !== null &&
+        lifter?.internal_id !== undefined &&
+        String(lifter.internal_id).trim() !== '';
+}
+
+/**
+ * Compare two lifters by canonical survivor priority (negative => `a` is stronger):
+ *   (1) has Sport80 internal_id
+ *   (2) more usaw_meet_results
+ *   (3) lower lifter_id
+ */
+function compareCanonicalSurvivorPriority(a, b, lifterStats) {
+    const aHasInt = hasInternalId(a) ? 1 : 0;
+    const bHasInt = hasInternalId(b) ? 1 : 0;
+    if (aHasInt !== bHasInt) return bHasInt - aHasInt;
+
+    const aCount = lifterStats?.get(a.lifter_id)?.count || 0;
+    const bCount = lifterStats?.get(b.lifter_id)?.count || 0;
+    if (aCount !== bCount) return bCount - aCount;
+
+    return Number(a.lifter_id) - Number(b.lifter_id);
+}
+
 function buildMemberCollisionReviewRecord(membershipNumber, group, lifterStats, { includeNote = false, detectedAt = new Date().toISOString() } = {}) {
     const sortedGroup = [...group].sort((a, b) => a.lifter_id - b.lifter_id);
-    const primary = sortedGroup[0];
-    const pNorm = normalizeName(primary.athlete_name);
-    const candidate = sortedGroup.slice(1).find(g => normalizeName(g.athlete_name) !== pNorm) || sortedGroup[1];
-    const cNorm = normalizeName(candidate.athlete_name);
+    let primary = sortedGroup[0];
+    let pNorm = normalizeName(primary.athlete_name);
+    let candidate = sortedGroup.slice(1).find(g => normalizeName(g.athlete_name) !== pNorm) || sortedGroup[1];
+    let cNorm = normalizeName(candidate.athlete_name);
+
+    // For identical-name duplicate_profile rows, always stage the stronger profile
+    // as candidate_entity_id (default Admin Panel merge target) and weaker as primary_entity_id.
+    if (pNorm === cNorm) {
+        const ranked = [primary, candidate].sort((a, b) => compareCanonicalSurvivorPriority(a, b, lifterStats));
+        candidate = ranked[0];
+        primary = ranked[1];
+        pNorm = normalizeName(primary.athlete_name);
+        cNorm = normalizeName(candidate.athlete_name);
+    }
 
     const pStat = lifterStats.get(primary.lifter_id) || {};
     const cStat = lifterStats.get(candidate.lifter_id) || {};
@@ -124,6 +158,12 @@ function buildMemberCollisionReviewRecord(membershipNumber, group, lifterStats, 
     let formerStat = pEarlier ? pStat : cStat;
     let canonical = pEarlier ? candidate : primary;
     let canonicalStat = pEarlier ? cStat : pStat;
+    if (pNorm === cNorm) {
+        former = primary;
+        formerStat = pStat;
+        canonical = candidate;
+        canonicalStat = cStat;
+    }
 
     const distinctInternalIds = Array.from(
         new Set(
@@ -421,6 +461,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+    compareCanonicalSurvivorPriority,
     buildMemberCollisionReviewRecord,
     fetchLifterCollisionStats
 };
