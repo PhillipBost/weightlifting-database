@@ -44,10 +44,12 @@ const {
     fetchHistoricalTotals
 } = require('./lib/athlete-evaluator-engine.js');
 
-const supabase = createClient(
-    process.env.SUPABASE_URL,
-    process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY
-);
+const supabase = (process.env.SUPABASE_URL && (process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY))
+    ? createClient(
+        process.env.SUPABASE_URL,
+        process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY
+    )
+    : null;
 
 // Generic paginated fetch helper to bypass PostgREST 1000-row limits
 async function fetchAll(client, table, select, filterFn) {
@@ -121,43 +123,83 @@ function mapRawRowToProfile(fedCode, row) {
     return null;
 }
 
-async function fetchAthleteProfileById(fedCode, athleteId) {
+async function lookupAthleteProfileById(client, fedCode, athleteId) {
     const cleanId = parseInt(athleteId, 10);
-    if (isNaN(cleanId)) return null;
+    if (isNaN(cleanId)) {
+        return {
+            profile: null,
+            notFound: false,
+            error: new Error(`Invalid numeric athlete ID: ${athleteId}`),
+            unsupportedFederation: false
+        };
+    }
 
     if (fedCode === 'IWF') {
-        const { data } = await supabase
+        const { data, error } = await client
             .from('iwf_lifters')
             .select('db_lifter_id, athlete_name, gender, birth_year, country_code, country_name')
             .eq('db_lifter_id', cleanId)
             .maybeSingle();
-        return mapRawRowToProfile('IWF', data);
+        if (error) return { profile: null, notFound: false, error, unsupportedFederation: false };
+        if (!data) return { profile: null, notFound: true, error: null, unsupportedFederation: false };
+        return { profile: mapRawRowToProfile('IWF', data), notFound: false, error: null, unsupportedFederation: false };
     }
     if (fedCode === 'USAW') {
-        const { data } = await supabase
+        const { data, error: viewErr } = await client
             .from('distinct_usaw_lifters_view')
             .select('lifter_id, lifter_name, gender, birth_year')
             .eq('lifter_id', cleanId)
             .maybeSingle();
-        if (data) return mapRawRowToProfile('USAW', data);
+        if (!viewErr && data) {
+            return { profile: mapRawRowToProfile('USAW', data), notFound: false, error: null, unsupportedFederation: false };
+        }
 
-        // Fallback to usaw_lifters for debut/zero-total lifters omitted from distinct_usaw_lifters_view
-        const { data: baseRow } = await supabase
+        // Authoritative check on base table usaw_lifters (handles debut/zero-total lifters and confirms true deletion)
+        const { data: baseRow, error: baseErr } = await client
             .from('usaw_lifters')
             .select('lifter_id, athlete_name')
             .eq('lifter_id', cleanId)
             .maybeSingle();
-        return mapRawRowToProfile('USAW', baseRow);
+        if (baseErr) return { profile: null, notFound: false, error: baseErr, unsupportedFederation: false };
+        if (!baseRow) return { profile: null, notFound: true, error: null, unsupportedFederation: false };
+        return { profile: mapRawRowToProfile('USAW', baseRow), notFound: false, error: null, unsupportedFederation: false };
     }
     if (fedCode === 'OWLCMS') {
-        const { data } = await supabase
+        const { data, error } = await client
             .from('owlcms_lifters')
             .select('lifter_id, athlete_name, gender, birth_year, country_code, club_name')
             .eq('lifter_id', cleanId)
             .maybeSingle();
-        return mapRawRowToProfile('OWLCMS', data);
+        if (error) return { profile: null, notFound: false, error, unsupportedFederation: false };
+        if (!data) return { profile: null, notFound: true, error: null, unsupportedFederation: false };
+        return { profile: mapRawRowToProfile('OWLCMS', data), notFound: false, error: null, unsupportedFederation: false };
     }
-    return null;
+    return { profile: null, notFound: false, error: null, unsupportedFederation: true };
+}
+
+async function fetchAthleteProfileById(fedCode, athleteId) {
+    const res = await lookupAthleteProfileById(supabase, fedCode, athleteId);
+    return res.profile;
+}
+
+async function handleMissingSourceEvaluation({ client, task, sCode, isDryRun, logger = console }) {
+    if (isDryRun) {
+        logger.log(`  [DRY RUN] Would prune orphaned evaluation ${task.evaluation_id} for missing source athlete [${sCode}] ${task.source_athlete_id}.`);
+        return { pruned: true, dryRun: true, error: null };
+    }
+
+    const { error } = await client
+        .from('athlete_linking_evaluations')
+        .delete()
+        .eq('evaluation_id', task.evaluation_id);
+
+    if (error) {
+        logger.error(`  ❌ Failed to prune orphaned evaluation ${task.evaluation_id} for missing source athlete [${sCode}] ${task.source_athlete_id}: ${error.message}`);
+        return { pruned: false, dryRun: false, error };
+    }
+
+    logger.warn(`  🧹 Pruned orphaned evaluation ${task.evaluation_id} for missing source athlete [${sCode}] ${task.source_athlete_id}.`);
+    return { pruned: true, dryRun: false, error: null };
 }
 
 async function fetchSourceMeetResultsForPhysics(fedCode, athleteId) {
@@ -338,6 +380,10 @@ async function hydrateTotals(fedCode, profile) {
 }
 
 async function main() {
+    if (!supabase) {
+        console.error('ERROR: Missing SUPABASE_URL or SUPABASE_SECRET_KEY / SUPABASE_SERVICE_ROLE_KEY in environment.');
+        process.exit(1);
+    }
     const startTime = Date.now();
     const args = minimist(process.argv.slice(2), {
         boolean: ['dry-run', 're-evaluate', 'verbose'],
@@ -426,6 +472,7 @@ async function main() {
             matchedCount: 0,
             reviewNeededCount: 0,
             isolatedCount: 0,
+            orphansPruned: 0,
             isDryRun,
             isReEvaluate,
             executionTimeMs: Date.now() - startTime
@@ -509,6 +556,7 @@ async function main() {
     let matchedCount = 0;
     let reviewNeededCount = 0;
     let isolatedCount = 0;
+    let orphansPruned = 0;
 
     for (const task of tasks) {
         const sourceFed = fedByUuid.get(task.source_federation_id);
@@ -533,12 +581,27 @@ async function main() {
             console.log(`[Task ${task.evaluation_id}] Evaluating Source [${sCode}] ID ${task.source_athlete_id} -> Target [${tCode}]`);
         }
 
-        // Fetch Source Athlete Profile
-        const sourceProfile = await fetchAthleteProfileById(sCode, task.source_athlete_id);
-        if (!sourceProfile) {
-            console.warn(`  ⚠️ Source athlete [${sCode}] ${task.source_athlete_id} not found in database. Skipping.`);
+        // Fetch Source Athlete Profile (with strict separation of true deletion vs transient errors)
+        const sourceLookup = await lookupAthleteProfileById(supabase, sCode, task.source_athlete_id);
+        if (sourceLookup.error) {
+            console.error(`  ❌ Database error looking up source athlete [${sCode}] ${task.source_athlete_id}: ${sourceLookup.error.message}. Skipping without pruning.`);
             continue;
         }
+        if (sourceLookup.unsupportedFederation) {
+            console.warn(`  ⚠️ Unsupported source federation [${sCode}] for evaluation_id=${task.evaluation_id}. Skipping without pruning.`);
+            continue;
+        }
+        if (sourceLookup.notFound) {
+            const pruneResult = await handleMissingSourceEvaluation({
+                client: supabase,
+                task,
+                sCode,
+                isDryRun
+            });
+            if (pruneResult.pruned) orphansPruned++;
+            continue;
+        }
+        const sourceProfile = sourceLookup.profile;
 
         const isIwfUsawPair = (sCode === 'IWF' && tCode === 'USAW') || (sCode === 'USAW' && tCode === 'IWF');
         let sourceMeetResults = [];
@@ -927,6 +990,7 @@ async function main() {
         matchedCount,
         reviewNeededCount,
         isolatedCount,
+        orphansPruned,
         isDryRun,
         isReEvaluate,
         executionTimeMs: Date.now() - startTime
@@ -937,13 +1001,22 @@ async function main() {
     console.log(`  Matches Formed:        ${summary.matchedCount}`);
     console.log(`  Staged for Review:     ${summary.reviewNeededCount}`);
     console.log(`  Vetted Isolated:       ${summary.isolatedCount}`);
+    console.log(`  Orphans Pruned:        ${summary.orphansPruned}`);
     console.log(`  Execution Time:        ${summary.executionTimeMs}ms\n`);
 
     console.log('__ATHLETE_EVALUATOR_SUMMARY_JSON__:' + JSON.stringify(summary));
     process.exit(0);
 }
 
-main().catch(err => {
-    console.error('Fatal Evaluator Exception:', err);
-    process.exit(1);
-});
+if (require.main === module) {
+    main().catch(err => {
+        console.error('Fatal Evaluator Exception:', err);
+        process.exit(1);
+    });
+}
+
+module.exports = {
+    lookupAthleteProfileById,
+    handleMissingSourceEvaluation,
+    mapRawRowToProfile
+};

@@ -2,6 +2,13 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2026-12-07 (Eastern Standard Time)
+
+- **Orphaned Evaluation Pruning & Lifter-Deletion Hygiene in `public.athlete_linking_evaluations` (`scripts/production/run-athlete-linking-evaluator.js`, `tests/run-athlete-linking-evaluator-orphans.test.js`, `migrations/add_athlete_linking_evaluations_orphan_cleanup_triggers.sql`)**:
+  - Updated `scripts/production/run-athlete-linking-evaluator.js` with `lookupAthleteProfileById()` and `handleMissingSourceEvaluation()` to distinguish authoritative missing-source rows (`usaw_lifters`, `iwf_lifters`, `owlcms_lifters`) from transient database errors or unsupported federations, deleting confirmed orphaned rows in live mode, previewing without mutation in `--dry-run` mode, and emitting `orphansPruned` in console output and `__ATHLETE_EVALUATOR_SUMMARY_JSON__`.
+  - Added Jest unit tests in `tests/run-athlete-linking-evaluator-orphans.test.js` verifying live pruning, dry-run preview, transient-error refusal, unsupported-federation refusal, and USA Weightlifting (USAW) fallback lookups.
+  - Prepared an owner-run Structured Query Language (SQL) migration (`migrations/add_athlete_linking_evaluations_orphan_cleanup_triggers.sql`) installing `AFTER DELETE` triggers on `public.usaw_lifters`, `public.iwf_lifters`, and `public.owlcms_lifters` (via `public.cleanup_athlete_linking_evaluations_on_lifter_delete()`) to delete orphaned source rows and re-queue `REVIEW_NEEDED` rows whose target athlete was deleted, paired with a one-time orphan cleanup sweep across USA Weightlifting (USAW), International Weightlifting Federation (IWF), and Open Weightlifting Competition Management System (OWLCMS).
+
 ## [Added] - 2026-12-07 (Eastern Standard Time)
 
 - **End-User Issue Flagging, Ticketing, & Public Record Annotations Schema (`migrations/create_issue_ticketing_and_annotations_tables.sql`, `SCHEMA.md`)**:
