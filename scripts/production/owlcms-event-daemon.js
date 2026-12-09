@@ -22,15 +22,21 @@ const {
     drainQueuedCrossFederationRuns,
     recoverStaleRunningDrainRuns
 } = require('./lib/cross-federation-drain-worker');
+const {
+    drainQueuedAdminScriptRuns,
+    recoverStaleRunningAdminScriptRuns
+} = require('./lib/admin-script-worker');
 
 const PIPELINE_DEBOUNCE_MS = 1500; // Debounce window for burst OWLCMS meet imports
 const SHARD_DEBOUNCE_MS = 2000;    // Debounce window for bulk athlete shard triggers
 const CROSS_FED_DRAIN_DEBOUNCE_MS = 500; // Fast wake-up for queued cross-federation drains
+const ADMIN_SCRIPT_DEBOUNCE_MS = 500;    // Fast wake-up for queued admin script runs
 
 let pipelineDebounceTimer = null;
 let shardDebounceTimer = null;
 let meetShardDebounceTimer = null;
 let crossFedDrainDebounceTimer = null;
+let adminScriptDebounceTimer = null;
 
 let isPipelineActive = false;
 let pendingPipelineRunQueued = false;
@@ -43,6 +49,9 @@ let pendingMeetDrainQueued = false;
 
 let isDrainingCrossFed = false;
 let pendingCrossFedDrainQueued = false;
+
+let isDrainingAdminScripts = false;
+let pendingAdminScriptsQueued = false;
 
 let pool = null;
 let activeClient = null;
@@ -270,6 +279,45 @@ function triggerDebouncedCrossFederationDrain() {
 }
 
 /**
+ * Drain queued allowlisted Admin UI script runs sequentially (1 at a time)
+ */
+async function runAdminScriptQueue() {
+    if (!pool) return;
+
+    if (isDrainingAdminScripts) {
+        pendingAdminScriptsQueued = true;
+        return;
+    }
+
+    isDrainingAdminScripts = true;
+    try {
+        await drainQueuedAdminScriptRuns(pool, { logPrefix: '[DAEMON-SCRIPT]' });
+    } catch (err) {
+        console.error('[DAEMON-SCRIPT] Error during admin script queue drain:', err.message);
+    } finally {
+        isDrainingAdminScripts = false;
+        if (pendingAdminScriptsQueued) {
+            pendingAdminScriptsQueued = false;
+            runAdminScriptQueue();
+        }
+    }
+}
+
+/**
+ * Debounce burst notifications for queued admin script runs
+ */
+function triggerDebouncedAdminScriptQueue() {
+    if (adminScriptDebounceTimer) {
+        clearTimeout(adminScriptDebounceTimer);
+    }
+
+    adminScriptDebounceTimer = setTimeout(() => {
+        adminScriptDebounceTimer = null;
+        runAdminScriptQueue();
+    }, ADMIN_SCRIPT_DEBOUNCE_MS);
+}
+
+/**
  * Main daemon startup and listener loop
  */
 async function startDaemon() {
@@ -306,6 +354,9 @@ async function startDaemon() {
         } else if (msg.channel === 'cross_federation_drain_event') {
             console.log(`[DAEMON] Received Postgres notification on "cross_federation_drain_event": ${msg.payload || ''}`);
             triggerDebouncedCrossFederationDrain();
+        } else if (msg.channel === 'admin_script_run_event') {
+            console.log(`[DAEMON] Received Postgres notification on "admin_script_run_event": ${msg.payload || ''}`);
+            triggerDebouncedAdminScriptQueue();
         }
     });
 
@@ -321,15 +372,19 @@ async function startDaemon() {
         await client.query('LISTEN athlete_shard_event');
         await client.query('LISTEN meet_shard_event');
         await client.query('LISTEN cross_federation_drain_event');
-        console.log('📡 [DAEMON] Actively listening on channels: "owlcms_pipeline_event", "athlete_shard_event", "meet_shard_event", "cross_federation_drain_event"');
+        await client.query('LISTEN admin_script_run_event');
+        console.log('📡 [DAEMON] Actively listening on channels: "owlcms_pipeline_event", "athlete_shard_event", "meet_shard_event", "cross_federation_drain_event", "admin_script_run_event"');
         console.log('💤 [DAEMON] Daemon is idle (0% CPU). Awaiting database change events from Supabase/Next.js...\n');
 
-        // Startup catch-up: recover stale RUNNING drains and drain any queued items
+        // Startup catch-up: recover stale RUNNING jobs and drain any queued items
         drainAthleteShardQueue();
         runMeetShardDrain();
         recoverStaleRunningDrainRuns(pool)
             .catch(err => console.error('[DAEMON-DRAIN] Stale run recovery failed:', err.message))
             .finally(() => runCrossFederationDrain());
+        recoverStaleRunningAdminScriptRuns(pool)
+            .catch(err => console.error('[DAEMON-SCRIPT] Stale run recovery failed:', err.message))
+            .finally(() => runAdminScriptQueue());
     } catch (err) {
         console.error('[DAEMON] Initial connection failed:', err.message);
         reconnect();
@@ -352,12 +407,14 @@ const shutdown = async () => {
     if (shardDebounceTimer) clearTimeout(shardDebounceTimer);
     if (meetShardDebounceTimer) clearTimeout(meetShardDebounceTimer);
     if (crossFedDrainDebounceTimer) clearTimeout(crossFedDrainDebounceTimer);
+    if (adminScriptDebounceTimer) clearTimeout(adminScriptDebounceTimer);
     if (activeClient) {
         try {
             await activeClient.query('UNLISTEN owlcms_pipeline_event');
             await activeClient.query('UNLISTEN athlete_shard_event');
             await activeClient.query('UNLISTEN meet_shard_event');
             await activeClient.query('UNLISTEN cross_federation_drain_event');
+            await activeClient.query('UNLISTEN admin_script_run_event');
             await activeClient.end();
         } catch {}
     }

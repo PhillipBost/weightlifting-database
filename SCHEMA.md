@@ -631,3 +631,28 @@ Administrator-controlled public notices and `"Under Review"` indicators dynamica
 | `created_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | Creation timestamp |
 | `updated_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | Auto-maintained update timestamp |
 | `deactivated_at` | `timestamptz` | | Timestamp when the annotation was deactivated |
+
+---
+
+## Event-Driven Admin Script Queue
+
+### `admin_script_runs`
+
+Universal allowlisted queue and audit log for Admin User Interface (UI) backend script executions triggered from Vercel serverless routes and executed by `scripts/production/owlcms-event-daemon.js` via PostgreSQL `LISTEN admin_script_run_event`. Defined in `migrations/create_admin_script_runs_table.sql`. Row-Level Security (RLS) restricts access strictly to `service_role` and authenticated administrators via `public.is_admin(auth.uid())`.
+
+| Column | Type | Constraints | Description |
+| :--- | :--- | :--- | :--- |
+| `id` | `bigint` | **PK**, GENERATED ALWAYS AS IDENTITY | Run identifier |
+| `created_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | Enqueue timestamp |
+| `started_at` | `timestamptz` | | Timestamp when the daemon claimed the run |
+| `completed_at` | `timestamptz` | | Completion timestamp |
+| `duration_ms` | `integer` | | Wall-clock execution duration in milliseconds |
+| `triggered_by` | `text` | | Administrator email or Universally Unique Identifier (UUID) |
+| `script_key` | `text` | NOT NULL, CHECK `~ '^[a-z0-9_-]{2,64}$'` | Allowlisted script key (`audit_meet_differentials`, `unified_scraper`, `verify_homonym_splits`, `execute_homonym_splits`, `consolidate_duplicate_profiles`, `scan_usaw_name_changes`, `iwf_scraper`) |
+| `args_json` | `jsonb` | NOT NULL, DEFAULT `'[]'::jsonb`, CHECK `jsonb_typeof(args_json) = 'array'` | Command-Line Interface (CLI) argument array validated against the script allowlist |
+| `command_preview` | `text` | | Human-readable command string |
+| `status` | `text` | NOT NULL, DEFAULT `'QUEUED'`, CHECK `IN ('QUEUED', 'RUNNING', 'SUCCESS', 'FAILED')` | Run lifecycle state |
+| `exit_code` | `integer` | | Child process exit code |
+| `summary_json` | `jsonb` | | Parsed structured summary JavaScript Object Notation Binary (JSONB) emitted by the script |
+| `console_logs` | `text` | | Live-flushed standard output and standard error log archive |
+| `error_message` | `text` | | Failure or timeout summary when `status = 'FAILED'` |

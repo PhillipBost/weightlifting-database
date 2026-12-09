@@ -83,9 +83,9 @@ Every cross-federation link must adhere to universal demographic anchoring `(gen
    - Overlapping meet imports never spawn duplicate runners; the active process executes a self-draining loop until all `PENDING` lifters across all newly uploaded meets are linked.
 
 4. **Change-Triggered Automation Daemon**:
-   - Persistent worker daemon (`scripts/production/owlcms-event-daemon.js`) connects to PostgreSQL via `LISTEN owlcms_pipeline_event`, `LISTEN athlete_shard_event`, `LISTEN meet_shard_event`, and `LISTEN cross_federation_drain_event`.
-   - Wakes up instantaneously upon `INSERT`, `UPDATE`, or `DELETE` across athlete, meet, result, location/listing, and alias tables (`public.athlete_shard_queue`, `public.meet_shard_queue`) as well as `QUEUED` cross-federation drain requests (`public.cross_federation_drain_runs`).
-   - Debounces burst imports, executes `runPipeline()`, atomically claims and runs queued cross-federation athlete-linking drains via `scripts/production/lib/cross-federation-drain-worker.js`, and automatically updates affected static athlete shards (`/{federation}/{shardId}/{id}.json.gz`) and meet shards (`/meets/{federation}/{shardId}/{meetId}.json.gz`) on disk without polling or open inbound firewall ports.
+   - Persistent worker daemon (`scripts/production/owlcms-event-daemon.js`) connects to PostgreSQL via `LISTEN owlcms_pipeline_event`, `LISTEN athlete_shard_event`, `LISTEN meet_shard_event`, `LISTEN cross_federation_drain_event`, and `LISTEN admin_script_run_event`.
+   - Wakes up instantaneously upon `INSERT`, `UPDATE`, or `DELETE` across athlete, meet, result, location/listing, and alias tables (`public.athlete_shard_queue`, `public.meet_shard_queue`), `QUEUED` cross-federation drain requests (`public.cross_federation_drain_runs`), and `QUEUED` allowlisted Admin User Interface (UI) script jobs (`public.admin_script_runs`).
+   - Debounces burst imports, executes `runPipeline()`, atomically claims and runs queued cross-federation athlete-linking drains via `scripts/production/lib/cross-federation-drain-worker.js` and allowlisted admin scripts (including Puppeteer-based Sport80 auditors/verifiers) via `scripts/production/lib/admin-script-worker.js`, and automatically updates affected static athlete shards (`/{federation}/{shardId}/{id}.json.gz`) and meet shards (`/meets/{federation}/{shardId}/{meetId}.json.gz`) on disk without polling or open inbound firewall ports.
 
 ---
 
