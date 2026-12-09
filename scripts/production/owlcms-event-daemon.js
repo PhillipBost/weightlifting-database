@@ -24,7 +24,8 @@ const {
 } = require('./lib/cross-federation-drain-worker');
 const {
     drainQueuedAdminScriptRuns,
-    recoverStaleRunningAdminScriptRuns
+    recoverStaleRunningAdminScriptRuns,
+    requestCancelActiveAdminScriptRun
 } = require('./lib/admin-script-worker');
 
 const PIPELINE_DEBOUNCE_MS = 1500; // Debounce window for burst OWLCMS meet imports
@@ -355,8 +356,15 @@ async function startDaemon() {
             console.log(`[DAEMON] Received Postgres notification on "cross_federation_drain_event": ${msg.payload || ''}`);
             triggerDebouncedCrossFederationDrain();
         } else if (msg.channel === 'admin_script_run_event') {
+            let parsed = {};
+            try { parsed = msg.payload ? JSON.parse(msg.payload) : {}; } catch {}
             console.log(`[DAEMON] Received Postgres notification on "admin_script_run_event": ${msg.payload || ''}`);
-            triggerDebouncedAdminScriptQueue();
+            if (parsed.status === 'CANCEL_REQUESTED' && parsed.run_id !== undefined && parsed.run_id !== null) {
+                const signalled = requestCancelActiveAdminScriptRun(parsed.run_id);
+                console.log(`[DAEMON-SCRIPT] Cancel request for run #${parsed.run_id}: ${signalled ? 'signalled active process' : 'no matching active process in this worker'}`);
+            } else {
+                triggerDebouncedAdminScriptQueue();
+            }
         }
     });
 

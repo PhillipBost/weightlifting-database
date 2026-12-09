@@ -15,6 +15,46 @@ const MAX_LOG_BYTES = 4 * 1024 * 1024; // 4 MB defensive cap for rich audit diff
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes for multi-meet Puppeteer audits
 const DEFAULT_LOG_FLUSH_INTERVAL_MS = 2000;
 
+// In-memory registry of currently executing child processes keyed by String(runId)
+const activeRunProcesses = new Map();
+
+/**
+ * Terminate a spawned child process and, when detached on POSIX, its entire
+ * process group (including headless Chromium / Puppeteer descendants).
+ */
+function terminateChildProcessTree(child, signal, isDetached) {
+    if (!child || !child.pid) return;
+    if (isDetached && process.platform !== 'win32') {
+        try {
+            process.kill(-child.pid, signal);
+            return;
+        } catch {
+            // Fall back to direct child kill if process group no longer exists
+        }
+    }
+    try {
+        child.kill(signal);
+    } catch {}
+}
+
+/**
+ * Request immediate cancellation of an actively executing run by its runId.
+ * Returns true if an active child process was found and signalled.
+ */
+function requestCancelActiveAdminScriptRun(runId, reason = 'Cancellation requested by admin') {
+    if (runId === null || runId === undefined) return false;
+    const key = String(runId);
+    const handle = activeRunProcesses.get(key);
+    if (!handle || typeof handle.cancel !== 'function') {
+        return false;
+    }
+    return handle.cancel(reason);
+}
+
+function getActiveAdminScriptRunIds() {
+    return Array.from(activeRunProcesses.keys());
+}
+
 const SCRIPT_REGISTRY = Object.freeze({
     audit_meet_differentials: Object.freeze({
         relativePath: 'scripts/production/audit-meet-differentials.js',
@@ -274,7 +314,7 @@ function parseSummaryJsonByMarker(logs, marker) {
 }
 
 /**
- * Mark abandoned RUNNING admin script runs older than staleMinutes as FAILED on startup.
+ * Mark abandoned RUNNING / CANCEL_REQUESTED admin script runs older than staleMinutes on startup.
  */
 async function recoverStaleRunningAdminScriptRuns(pool, staleMinutes = 45, logPrefix = '[DAEMON-SCRIPT]') {
     const safeMinutes = Number.isFinite(Number(staleMinutes)) && Number(staleMinutes) > 0
@@ -283,28 +323,35 @@ async function recoverStaleRunningAdminScriptRuns(pool, staleMinutes = 45, logPr
 
     const { rows } = await pool.query(
         `UPDATE public.admin_script_runs
-         SET status = 'FAILED',
+         SET status = CASE
+                 WHEN status = 'CANCEL_REQUESTED' THEN 'CANCELLED'
+                 ELSE 'FAILED'
+             END,
              completed_at = now(),
              error_message = COALESCE(
                  error_message,
-                 'Marked failed on daemon startup after exceeding stale-run threshold'
+                 CASE
+                     WHEN status = 'CANCEL_REQUESTED' THEN 'Marked cancelled on daemon startup after prior cancellation request'
+                     ELSE 'Marked failed on daemon startup after exceeding stale-run threshold'
+                 END
              )
-         WHERE status = 'RUNNING'
+         WHERE status IN ('RUNNING', 'CANCEL_REQUESTED')
            AND COALESCE(started_at, created_at) < now() - ($1::int * interval '1 minute')
-         RETURNING id`,
+         RETURNING id, status`,
         [safeMinutes]
     );
 
     const recoveredIds = (rows || []).map(r => r.id);
     if (recoveredIds.length > 0) {
-        console.warn(`${logPrefix} ⚠️ Recovered ${recoveredIds.length} stale RUNNING admin script run(s): [${recoveredIds.join(', ')}]`);
+        console.warn(`${logPrefix} ⚠️ Recovered ${recoveredIds.length} stale RUNNING/CANCEL_REQUESTED admin script run(s): [${recoveredIds.join(', ')}]`);
     }
     return recoveredIds;
 }
 
 /**
  * Spawn an allowlisted Node.js script with shell: false, stream stdout/stderr
- * into a capped log buffer with periodic flushes, and enforce a hard timeout.
+ * into a capped log buffer with periodic flushes, support external cancellation,
+ * and enforce a hard timeout.
  */
 function runScriptProcess(scriptPath, args, options = {}) {
     const repoRoot = options.repoRoot || path.resolve(__dirname, '..', '..', '..');
@@ -319,10 +366,13 @@ function runScriptProcess(scriptPath, args, options = {}) {
         ? options.maxLogBytes
         : MAX_LOG_BYTES;
     const onLogFlush = typeof options.onLogFlush === 'function' ? options.onLogFlush : null;
+    const runKey = options.runId !== undefined && options.runId !== null ? String(options.runId) : null;
+    const useDetachedProcessGroup = process.platform !== 'win32';
 
     return new Promise((resolve) => {
         let settled = false;
         let timedOut = false;
+        let cancelled = false;
         let spawnError = null;
         let truncated = false;
         let logBuffer = '';
@@ -334,6 +384,7 @@ function runScriptProcess(scriptPath, args, options = {}) {
             cwd: repoRoot,
             env: process.env,
             shell: false,
+            detached: useDetachedProcessGroup,
             stdio: ['ignore', 'pipe', 'pipe']
         });
 
@@ -356,6 +407,27 @@ function runScriptProcess(scriptPath, args, options = {}) {
             dirtySinceLastFlush = true;
         };
 
+        const scheduleForceKill = () => {
+            if (killEscalationTimer) return;
+            killEscalationTimer = setTimeout(() => {
+                terminateChildProcessTree(child, 'SIGKILL', useDetachedProcessGroup);
+            }, 5000);
+            if (typeof killEscalationTimer.unref === 'function') killEscalationTimer.unref();
+        };
+
+        const cancel = (reason = 'Cancellation requested by admin') => {
+            if (settled || cancelled) return false;
+            cancelled = true;
+            appendChunk(`\n[DAEMON-SCRIPT] ${reason}. Sending SIGTERM...\n`);
+            terminateChildProcessTree(child, 'SIGTERM', useDetachedProcessGroup);
+            scheduleForceKill();
+            return true;
+        };
+
+        if (runKey) {
+            activeRunProcesses.set(runKey, { cancel, child });
+        }
+
         if (child.stdout) child.stdout.on('data', appendChunk);
         if (child.stderr) child.stderr.on('data', appendChunk);
 
@@ -370,19 +442,20 @@ function runScriptProcess(scriptPath, args, options = {}) {
         }
 
         const timeoutTimer = setTimeout(() => {
+            if (settled || cancelled) return;
             timedOut = true;
             appendChunk(`\n[DAEMON-SCRIPT] Execution exceeded timeout (${timeoutMs}ms). Sending SIGTERM...\n`);
-            try { child.kill('SIGTERM'); } catch {}
-            killEscalationTimer = setTimeout(() => {
-                try { child.kill('SIGKILL'); } catch {}
-            }, 5000);
-            if (typeof killEscalationTimer.unref === 'function') killEscalationTimer.unref();
+            terminateChildProcessTree(child, 'SIGTERM', useDetachedProcessGroup);
+            scheduleForceKill();
         }, timeoutMs);
         if (typeof timeoutTimer.unref === 'function') timeoutTimer.unref();
 
         const finalize = (exitCode) => {
             if (settled) return;
             settled = true;
+            if (runKey) {
+                activeRunProcesses.delete(runKey);
+            }
             clearTimeout(timeoutTimer);
             if (killEscalationTimer) clearTimeout(killEscalationTimer);
             if (flushInterval) clearInterval(flushInterval);
@@ -390,6 +463,7 @@ function runScriptProcess(scriptPath, args, options = {}) {
                 exitCode: exitCode === undefined ? null : exitCode,
                 logs: logBuffer,
                 timedOut,
+                cancelled,
                 spawnError
             });
         };
@@ -481,12 +555,19 @@ async function processNextQueuedAdminScriptRun(pool, options = {}) {
 
     const flushLogs = async (partialLogs) => {
         try {
-            await pool.query(
+            const flushRes = await pool.query(
                 `UPDATE public.admin_script_runs
                  SET console_logs = $2
-                 WHERE id = $1 AND status = 'RUNNING'`,
+                 WHERE id = $1 AND status IN ('RUNNING', 'CANCEL_REQUESTED')
+                 RETURNING status`,
                 [run.id, partialLogs]
             );
+            const currentStatus = flushRes && flushRes.rows && flushRes.rows[0]
+                ? flushRes.rows[0].status
+                : null;
+            if (currentStatus === 'CANCEL_REQUESTED') {
+                requestCancelActiveAdminScriptRun(run.id, 'Cancellation requested by admin (detected during log flush)');
+            }
         } catch (flushErr) {
             console.warn(`${logPrefix} ⚠️ Live log flush failed for run #${run.id}: ${flushErr.message}`);
         }
@@ -496,6 +577,7 @@ async function processNextQueuedAdminScriptRun(pool, options = {}) {
     try {
         procResult = await runProcess(scriptPath, args, {
             ...options,
+            runId: run.id,
             repoRoot,
             onLogFlush: flushLogs
         });
@@ -504,6 +586,7 @@ async function processNextQueuedAdminScriptRun(pool, options = {}) {
             exitCode: null,
             logs: `Unexpected worker error: ${unexpectedErr.message}`,
             timedOut: false,
+            cancelled: false,
             spawnError: unexpectedErr.message
         };
     }
@@ -511,11 +594,14 @@ async function processNextQueuedAdminScriptRun(pool, options = {}) {
     const durationMs = Math.max(0, Date.now() - startedMs);
     const logs = procResult.logs || '';
     const summary = parseSummaryJsonByMarker(logs, spec.summaryMarker);
-    const succeeded = procResult.exitCode === 0 && !procResult.timedOut && !procResult.spawnError;
-    const finalStatus = succeeded ? 'SUCCESS' : 'FAILED';
+    const cancelled = Boolean(procResult.cancelled);
+    const succeeded = !cancelled && procResult.exitCode === 0 && !procResult.timedOut && !procResult.spawnError;
+    const finalStatus = cancelled ? 'CANCELLED' : (succeeded ? 'SUCCESS' : 'FAILED');
 
     let errorMessage = null;
-    if (!succeeded) {
+    if (cancelled) {
+        errorMessage = 'Cancelled by admin';
+    } else if (!succeeded) {
         if (procResult.timedOut) {
             errorMessage = `Script "${run.script_key}" exceeded execution timeout`;
         } else if (procResult.spawnError) {
@@ -546,7 +632,9 @@ async function processNextQueuedAdminScriptRun(pool, options = {}) {
         ]
     );
 
-    if (succeeded) {
+    if (cancelled) {
+        console.warn(`${logPrefix} 🛑 Admin script run #${run.id} (${run.script_key}) CANCELLED after ${durationMs}ms`);
+    } else if (succeeded) {
         console.log(`${logPrefix} ✅ Admin script run #${run.id} (${run.script_key}) finished in ${durationMs}ms`);
     } else {
         console.error(`${logPrefix} ❌ Admin script run #${run.id} (${run.script_key}) FAILED in ${durationMs}ms: ${errorMessage}`);
@@ -584,6 +672,8 @@ module.exports = {
     validateScriptArgs,
     parseSummaryJsonByMarker,
     recoverStaleRunningAdminScriptRuns,
+    requestCancelActiveAdminScriptRun,
+    getActiveAdminScriptRunIds,
     runScriptProcess,
     processNextQueuedAdminScriptRun,
     drainQueuedAdminScriptRuns
