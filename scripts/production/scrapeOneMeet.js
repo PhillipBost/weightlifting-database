@@ -369,76 +369,106 @@ async function scrapeOneMeet(meetNumber, filePath){
             '--disable-extensions'
         ]
     });
-    const page = await browser.newPage();
-    await page.setViewport({width:1500, height:1000})
-    await page.goto(url, {
-        waitUntil: 'networkidle0'
-    })
-    
-    
-    async function getPageData(){    
-        return await page.$eval(
-             ".data-table div div.v-data-table div.v-data-footer div.v-data-footer__pagination",
-             x =>  x.textContent
-        )
-    }
-    
-        
-    const tableHeaderData = await page.evaluate(()=>{
-        let elArr = Array.from(document.querySelectorAll(".data-table div div.v-data-table div.v-data-table__wrapper table thead tr th > span"))
-        elArr = elArr.map((x)=>{
-            return  x.textContent
-        })
-        return elArr
-    })
 
-	if(tableHeaderData.length > 0){
-		// Modify headers to match our split age category/weight class
-		if (tableHeaderData.length >= 3) {
-			// Replace the combined "Age Category" header with separate headers
-			tableHeaderData.splice(2, 1, 'Age Category', 'Weight Class');
-		}
-		
-		// Add Internal_ID column header
-		tableHeaderData.push('Internal_ID');
-    
-		let headerCSV = tableHeaderData.join('|');
-		headerCSV += '\n'
-		writeCSV(filePath, headerCSV);
-    }else{
-        await browser.close()
-        throw new Error('no meet available')
-    }
-
-
-    ///hunting in here
-    await getAthletesOnPage(getAmountMeetsOnPage(await getPageData()), page, filePath);
-    // console.log(await getPageData())
-
-    console.log('Initial page data:', await getPageData());
-	while(await handleTotalAthleteString(await getPageData())){
-        // console.log('getting resourses...')
-        await Promise.all([
-            page.waitForNetworkIdle(),
-            page.click('.data-table div div.v-data-table div.v-data-footer div.v-data-footer__icons-after'),
-        ]);
-        // console.log(await getPageData())
-        await getAthletesOnPage(getAmountMeetsOnPage(await getPageData()), page, filePath)
-    }
-	console.log('Final page data:', await getPageData());
-
-    // console.log('getting resourses...')
-    // console.log(await getPageData())
-    // console.log('done scraping')
-
-    // Perform base64 lookup fallback for athletes missing internal_ids
     try {
-        await performBase64LookupFallback(page, filePath);
-    } catch (error) {
-        console.log('⚠️ Base64 lookup fallback failed:', error.message);
-    }
+        const page = await browser.newPage();
+        await page.setViewport({width:1500, height:1000})
+        await page.goto(url, {
+            waitUntil: 'networkidle0'
+        })
+        
+        
+        async function getPageData(){    
+            return await page.$eval(
+                 ".data-table div div.v-data-table div.v-data-footer div.v-data-footer__pagination",
+                 x =>  x.textContent
+            )
+        }
+        
+            
+        const tableHeaderData = await page.evaluate(()=>{
+            let elArr = Array.from(document.querySelectorAll(".data-table div div.v-data-table div.v-data-table__wrapper table thead tr th > span"))
+            elArr = elArr.map((x)=>{
+                return  x.textContent
+            })
+            return elArr
+        })
 
-    await browser.close();
+        if(tableHeaderData.length > 0){
+            // Modify headers to match our split age category/weight class
+            if (tableHeaderData.length >= 3) {
+                // Replace the combined "Age Category" header with separate headers
+                tableHeaderData.splice(2, 1, 'Age Category', 'Weight Class');
+            }
+            
+            // Add Internal_ID column header
+            tableHeaderData.push('Internal_ID');
+        
+            let headerCSV = tableHeaderData.join('|');
+            headerCSV += '\n'
+            writeCSV(filePath, headerCSV);
+        }else{
+            throw new Error('no meet available')
+        }
+
+
+        ///hunting in here
+        let currentPageData = (await getPageData()).trim();
+        await getAthletesOnPage(getAmountMeetsOnPage(currentPageData), page, filePath);
+
+        console.log('Initial page data:', currentPageData);
+        const MAX_TABLE_PAGES = 100;
+        let pageCount = 1;
+
+        while (pageCount < MAX_TABLE_PAGES && handleTotalAthleteString(currentPageData)) {
+            const clickedNext = await page.evaluate(() => {
+                const nextBtn = document.querySelector('.v-data-footer__icons-after button:not([disabled])');
+                if (nextBtn && !nextBtn.disabled) {
+                    nextBtn.click();
+                    return true;
+                }
+                return false;
+            });
+
+            if (!clickedNext) {
+                console.warn(`⚠️ Next-page button missing or disabled at "${currentPageData}"; stopping pagination.`);
+                break;
+            }
+
+            let advanced = false;
+            try {
+                await page.waitForFunction((prev) => {
+                    const el = document.querySelector('.v-data-footer__pagination');
+                    const curr = el ? el.textContent.trim() : null;
+                    return curr && prev && curr !== prev;
+                }, { timeout: 10000 }, currentPageData);
+                await new Promise(resolve => setTimeout(resolve, 700));
+                advanced = true;
+            } catch (_) {
+                advanced = false;
+            }
+
+            const nextPageData = (await getPageData()).trim();
+            if (!advanced || !nextPageData || nextPageData === currentPageData) {
+                console.warn(`⚠️ Pagination did not advance from "${currentPageData}" (still "${nextPageData}"); stopping pagination.`);
+                break;
+            }
+
+            currentPageData = nextPageData;
+            pageCount++;
+            await getAthletesOnPage(getAmountMeetsOnPage(currentPageData), page, filePath);
+        }
+        console.log('Final page data:', currentPageData);
+
+        // Perform base64 lookup fallback for athletes missing internal_ids
+        try {
+            await performBase64LookupFallback(page, filePath);
+        } catch (error) {
+            console.log('⚠️ Base64 lookup fallback failed:', error.message);
+        }
+    } finally {
+        await browser.close();
+    }
 }
 
 
