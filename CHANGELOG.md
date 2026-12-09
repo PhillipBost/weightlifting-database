@@ -2,6 +2,13 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Added] - 2026-12-08 (Eastern Standard Time)
+
+- **Event-Driven Cross-Federation Drain Queue via PostgreSQL `LISTEN`/`NOTIFY` (`migrations/add_cross_federation_drain_queue_trigger.sql`, `scripts/production/lib/cross-federation-drain-worker.js`, `scripts/production/owlcms-event-daemon.js`, `tests/cross-federation-drain-worker.test.js`, `ARCHITECTURE.md`)**:
+  - Prepared an owner-run Structured Query Language (SQL) migration (`migrations/add_cross_federation_drain_queue_trigger.sql`) adding `'QUEUED'` to `public.cross_federation_drain_runs.status`, adding `started_at` and `orphans_pruned` columns plus a partial `QUEUED` index, and attaching `trigger_notify_cross_federation_drain_event` to publish PostgreSQL `NOTIFY` events on channel `cross_federation_drain_event` so deployed Vercel Admin User Interface (UI) routes can enqueue drains without spawning local child processes.
+  - Built `scripts/production/lib/cross-federation-drain-worker.js` to atomically claim `QUEUED` runs (`FOR UPDATE SKIP LOCKED`), spawn `scripts/production/run-athlete-linking-evaluator.js` with validated Command-Line Interface (CLI) flags and a 15-minute timeout guard, flush live `console_logs` periodically while `RUNNING`, parse `__ATHLETE_EVALUATOR_SUMMARY_JSON__` (including `orphansPruned`), and recover stale `RUNNING` rows on daemon startup.
+  - Wired `LISTEN cross_federation_drain_event` and startup catch-up into `scripts/production/owlcms-event-daemon.js` (also reusing the existing connection pool on reconnects), added Jest unit tests in `tests/cross-federation-drain-worker.test.js`, and updated `ARCHITECTURE.md` Section 5.4.
+
 ## [Fixed] - 2026-12-07 (Eastern Standard Time)
 
 - **Orphaned Evaluation Pruning & Lifter-Deletion Hygiene in `public.athlete_linking_evaluations` (`scripts/production/run-athlete-linking-evaluator.js`, `tests/run-athlete-linking-evaluator-orphans.test.js`, `migrations/add_athlete_linking_evaluations_orphan_cleanup_triggers.sql`)**:

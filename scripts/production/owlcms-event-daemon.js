@@ -18,13 +18,19 @@ const { Client, Pool } = require('pg');
 const { runPipeline } = require('./run-owlcms-pipeline');
 const { generateAthlete } = require('./assembler');
 const { drainMeetShardQueue } = require('./lib/meet-shard-refresh');
+const {
+    drainQueuedCrossFederationRuns,
+    recoverStaleRunningDrainRuns
+} = require('./lib/cross-federation-drain-worker');
 
 const PIPELINE_DEBOUNCE_MS = 1500; // Debounce window for burst OWLCMS meet imports
 const SHARD_DEBOUNCE_MS = 2000;    // Debounce window for bulk athlete shard triggers
+const CROSS_FED_DRAIN_DEBOUNCE_MS = 500; // Fast wake-up for queued cross-federation drains
 
 let pipelineDebounceTimer = null;
 let shardDebounceTimer = null;
 let meetShardDebounceTimer = null;
+let crossFedDrainDebounceTimer = null;
 
 let isPipelineActive = false;
 let pendingPipelineRunQueued = false;
@@ -34,6 +40,9 @@ let pendingShardDrainQueued = false;
 
 let isDrainingMeetQueue = false;
 let pendingMeetDrainQueued = false;
+
+let isDrainingCrossFed = false;
+let pendingCrossFedDrainQueued = false;
 
 let pool = null;
 let activeClient = null;
@@ -222,21 +231,62 @@ function triggerDebouncedPipeline(eventPayload) {
 }
 
 /**
+ * Drain queued cross-federation athlete linking runs sequentially
+ */
+async function runCrossFederationDrain() {
+    if (!pool) return;
+
+    if (isDrainingCrossFed) {
+        pendingCrossFedDrainQueued = true;
+        return;
+    }
+
+    isDrainingCrossFed = true;
+    try {
+        await drainQueuedCrossFederationRuns(pool, { logPrefix: '[DAEMON-DRAIN]' });
+    } catch (err) {
+        console.error('[DAEMON-DRAIN] Error during cross-federation drain:', err.message);
+    } finally {
+        isDrainingCrossFed = false;
+        if (pendingCrossFedDrainQueued) {
+            pendingCrossFedDrainQueued = false;
+            runCrossFederationDrain();
+        }
+    }
+}
+
+/**
+ * Debounce burst notifications for queued cross-federation drain runs
+ */
+function triggerDebouncedCrossFederationDrain() {
+    if (crossFedDrainDebounceTimer) {
+        clearTimeout(crossFedDrainDebounceTimer);
+    }
+
+    crossFedDrainDebounceTimer = setTimeout(() => {
+        crossFedDrainDebounceTimer = null;
+        runCrossFederationDrain();
+    }, CROSS_FED_DRAIN_DEBOUNCE_MS);
+}
+
+/**
  * Main daemon startup and listener loop
  */
 async function startDaemon() {
     const config = getPgConfig();
 
-    // Initialize shared connection pool for queries and shard compilation
-    pool = new Pool({
-        ...config,
-        max: 10,
-        idleTimeoutMillis: 30000
-    });
+    // Initialize shared connection pool once for queries and shard compilation
+    if (!pool) {
+        pool = new Pool({
+            ...config,
+            max: 10,
+            idleTimeoutMillis: 30000
+        });
 
-    pool.on('error', err => {
-        console.error('[DAEMON] Unexpected Pool error:', err.message);
-    });
+        pool.on('error', err => {
+            console.error('[DAEMON] Unexpected Pool error:', err.message);
+        });
+    }
 
     const client = new Client(config);
     activeClient = client;
@@ -253,6 +303,9 @@ async function startDaemon() {
         } else if (msg.channel === 'meet_shard_event') {
             console.log(`[DAEMON] Received Postgres notification on "meet_shard_event"`);
             triggerDebouncedMeetShardDrain();
+        } else if (msg.channel === 'cross_federation_drain_event') {
+            console.log(`[DAEMON] Received Postgres notification on "cross_federation_drain_event": ${msg.payload || ''}`);
+            triggerDebouncedCrossFederationDrain();
         }
     });
 
@@ -267,12 +320,16 @@ async function startDaemon() {
         await client.query('LISTEN owlcms_pipeline_event');
         await client.query('LISTEN athlete_shard_event');
         await client.query('LISTEN meet_shard_event');
-        console.log('📡 [DAEMON] Actively listening on channels: "owlcms_pipeline_event", "athlete_shard_event", "meet_shard_event"');
+        await client.query('LISTEN cross_federation_drain_event');
+        console.log('📡 [DAEMON] Actively listening on channels: "owlcms_pipeline_event", "athlete_shard_event", "meet_shard_event", "cross_federation_drain_event"');
         console.log('💤 [DAEMON] Daemon is idle (0% CPU). Awaiting database change events from Supabase/Next.js...\n');
 
-        // Startup catch-up: drain any pending outbox items that arrived while daemon was offline
+        // Startup catch-up: recover stale RUNNING drains and drain any queued items
         drainAthleteShardQueue();
         runMeetShardDrain();
+        recoverStaleRunningDrainRuns(pool)
+            .catch(err => console.error('[DAEMON-DRAIN] Stale run recovery failed:', err.message))
+            .finally(() => runCrossFederationDrain());
     } catch (err) {
         console.error('[DAEMON] Initial connection failed:', err.message);
         reconnect();
@@ -294,11 +351,13 @@ const shutdown = async () => {
     if (pipelineDebounceTimer) clearTimeout(pipelineDebounceTimer);
     if (shardDebounceTimer) clearTimeout(shardDebounceTimer);
     if (meetShardDebounceTimer) clearTimeout(meetShardDebounceTimer);
+    if (crossFedDrainDebounceTimer) clearTimeout(crossFedDrainDebounceTimer);
     if (activeClient) {
         try {
             await activeClient.query('UNLISTEN owlcms_pipeline_event');
             await activeClient.query('UNLISTEN athlete_shard_event');
             await activeClient.query('UNLISTEN meet_shard_event');
+            await activeClient.query('UNLISTEN cross_federation_drain_event');
             await activeClient.end();
         } catch {}
     }
