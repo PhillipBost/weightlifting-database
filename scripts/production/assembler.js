@@ -797,6 +797,18 @@ async function generateAthlete(params, externalClient = null) {
                 JOIN usaw_meets m ON r.meet_id = m.meet_id
                 WHERE dr.athlete_id IN (SELECT id FROM all_usaw_internal_ids)
             ),
+            usaw_profiles_agg AS (
+                SELECT jsonb_agg(
+                    jsonb_build_object(
+                        'lifter_id', ul_all.lifter_id,
+                        'athlete_name', ul_all.athlete_name,
+                        'internal_id', ul_all.internal_id,
+                        'membership_number', ul_all.membership_number
+                    ) ORDER BY ul_all.lifter_id ASC
+                ) as profiles
+                FROM usaw_lifters ul_all
+                WHERE ul_all.lifter_id IN (SELECT id FROM all_usaw_internal_ids)
+            ),
             id_collector AS (
                 -- Final collection of every ID type for shard generation
                 SELECT jsonb_build_object(
@@ -824,6 +836,7 @@ async function generateAthlete(params, externalClient = null) {
                 COALESCE(ira.results, '[]'::jsonb) as iwf_results,
                 COALESCE(ora.results, '[]'::jsonb) as owlcms_results,
                 COALESCE(ipa.profiles, '[]'::jsonb) as iwf_profiles,
+                COALESCE(upa.profiles, '[]'::jsonb) as usaw_profiles,
                 COALESCE(urn.rankings, '[]'::jsonb) as usaw_rankings,
                 idc.ids as shard_ids
             FROM (SELECT 1) dummy
@@ -834,6 +847,7 @@ async function generateAthlete(params, externalClient = null) {
             LEFT JOIN iwf_results_agg ira ON true
             LEFT JOIN owlcms_results_agg ora ON true
             LEFT JOIN iwf_profiles_agg ipa ON true
+            LEFT JOIN usaw_profiles_agg upa ON true
             LEFT JOIN usaw_rankings_agg urn ON true
             LEFT JOIN id_collector idc ON true;
         `;
@@ -950,9 +964,32 @@ async function generateAthlete(params, externalClient = null) {
         const latestUsaw = usawRes.find(r => r.date);
         const latestIwf = iwfRes.find(r => r.date);
 
+        const usawProfiles = Array.isArray(row.usaw_profiles) ? row.usaw_profiles : [];
+        const seenUsawInternalIds = new Set();
+        const usawExternalLinks = [];
+        for (const p of usawProfiles) {
+            if (p && p.internal_id && !seenUsawInternalIds.has(String(p.internal_id))) {
+                seenUsawInternalIds.add(String(p.internal_id));
+                usawExternalLinks.push({
+                    type: 'usaw',
+                    url: `https://usaweightlifting.sport80.com/public/rankings/member/${p.internal_id}`,
+                    lifter_id: p.lifter_id,
+                    membership_number: p.membership_number || null
+                });
+            }
+        }
+        if (row.internal_id && !seenUsawInternalIds.has(String(row.internal_id))) {
+            usawExternalLinks.push({
+                type: 'usaw',
+                url: `https://usaweightlifting.sport80.com/public/rankings/member/${row.internal_id}`,
+                lifter_id: row.usaw_internal_id || null,
+                membership_number: row.membership_number || null
+            });
+        }
+
         const externalLinks = [
             ...(row.iwf_profiles || []).map(p => ({ type: 'iwf', url: p.url })),
-            row.internal_id ? { type: 'usaw', url: `https://usaweightlifting.sport80.com/public/rankings/member/${row.internal_id}` } : null
+            ...usawExternalLinks
         ].filter(Boolean);
 
         const latestIwfLifterName = iwfRes.find(r => r.lifter_name && r.lifter_name.trim())?.lifter_name?.trim() || null;
@@ -1017,6 +1054,7 @@ async function generateAthlete(params, externalClient = null) {
             country_name: countryName,
             gender: gender,
             historical_names: historicalNames,
+            usaw_profiles: usawProfiles,
             external_links: externalLinks,
             usaw_results: row.usaw_results,
             iwf_results: row.iwf_results,
