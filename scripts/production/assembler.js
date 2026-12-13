@@ -481,6 +481,175 @@ function getYearlySnapshots(results, gender, source, birthYear) {
     return Object.keys(snapshots).length > 0 ? snapshots : null;
 }
 
+function buildUsawExternalLinks(usawProfiles = [], fallbackRow = {}) {
+    const profiles = Array.isArray(usawProfiles) ? usawProfiles : [];
+    const seenInternalIds = new Set();
+    const links = [];
+
+    for (const p of profiles) {
+        if (p && p.internal_id !== null && p.internal_id !== undefined && String(p.internal_id).trim() !== '') {
+            const internalKey = String(p.internal_id).trim();
+            if (seenInternalIds.has(internalKey)) continue;
+            seenInternalIds.add(internalKey);
+            links.push({
+                type: 'usaw',
+                url: `https://usaweightlifting.sport80.com/public/rankings/member/${internalKey}`,
+                lifter_id: p.lifter_id ?? null,
+                membership_number: p.membership_number ?? null,
+                internal_id: p.internal_id
+            });
+        }
+    }
+
+    if (
+        fallbackRow &&
+        fallbackRow.internal_id !== null &&
+        fallbackRow.internal_id !== undefined &&
+        String(fallbackRow.internal_id).trim() !== ''
+    ) {
+        const fallbackKey = String(fallbackRow.internal_id).trim();
+        if (!seenInternalIds.has(fallbackKey)) {
+            seenInternalIds.add(fallbackKey);
+            links.push({
+                type: 'usaw',
+                url: `https://usaweightlifting.sport80.com/public/rankings/member/${fallbackKey}`,
+                lifter_id: fallbackRow.usaw_internal_id ?? null,
+                membership_number: fallbackRow.membership_number ?? null,
+                internal_id: fallbackRow.internal_id
+            });
+        }
+    }
+
+    return links;
+}
+
+async function stageConflictingShardAlert(client, {
+    shardKey,
+    conflictReason,
+    usawProfiles,
+    conflictingLifterIds,
+    conflictingInternalIds
+}) {
+    const keyStr = String(shardKey || '').trim();
+    if (!keyStr || !Array.isArray(conflictingLifterIds) || conflictingLifterIds.length === 0) {
+        return { staged: false, reason: 'missing_key_or_lifters' };
+    }
+
+    const existing = await client.query(
+        `SELECT id
+         FROM public.admin_review_queue
+         WHERE category = 'conflicting_shard_write'
+           AND status = 'PENDING'
+           AND evidence->>'shard_key' = $1
+           AND evidence->>'conflict_reason' = $2
+         LIMIT 1`,
+        [keyStr, conflictReason]
+    );
+    if (existing.rows && existing.rows.length > 0) {
+        return { staged: false, reason: 'duplicate_pending', existingId: existing.rows[0].id };
+    }
+
+    const sortedLifterIds = [...new Set(conflictingLifterIds)].sort((a, b) => Number(a) - Number(b));
+    const primaryId = sortedLifterIds[0];
+    const candidateId = sortedLifterIds.length > 1 ? sortedLifterIds[sortedLifterIds.length - 1] : null;
+    const title = conflictReason === 'shared_membership_shard_key'
+        ? `Conflicting shard write on membership_number #${keyStr}: ${sortedLifterIds.length} distinct usaw_lifters (${sortedLifterIds.join(', ')})`
+        : `Conflicting shard write on shard key #${keyStr}: ${conflictingInternalIds.length} distinct USAW internal_ids without manual merge`;
+
+    const evidence = {
+        shard_key: keyStr,
+        conflict_reason: conflictReason,
+        usaw_profiles: usawProfiles,
+        conflicting_lifter_ids: sortedLifterIds,
+        conflicting_internal_ids: conflictingInternalIds,
+        detected_at: new Date().toISOString()
+    };
+
+    const inserted = await client.query(
+        `INSERT INTO public.admin_review_queue (
+            category,
+            title,
+            status,
+            primary_entity_type,
+            primary_entity_id,
+            candidate_entity_type,
+            candidate_entity_id,
+            evidence
+        ) VALUES (
+            'conflicting_shard_write',
+            $1,
+            'PENDING',
+            'usaw_lifters',
+            $2,
+            CASE WHEN $3::BIGINT IS NOT NULL THEN 'usaw_lifters' ELSE NULL END,
+            $3::BIGINT,
+            $4::jsonb
+        )
+        RETURNING id`,
+        [title, primaryId, candidateId, JSON.stringify(evidence)]
+    );
+
+    return { staged: true, id: inserted.rows?.[0]?.id || null, conflictReason, shardKey: keyStr };
+}
+
+async function detectAndStageShardConflicts(client, { usawProfiles = [], shardIds = {}, hasManualUsawMerge = false } = {}) {
+    const alerts = [];
+    const usawShardKeys = Array.isArray(shardIds?.usaw_ids)
+        ? [...new Set(shardIds.usaw_ids.filter(id => id !== null && id !== undefined && String(id).trim() !== '').map(id => String(id).trim()))]
+        : [];
+
+    // 1. Check whether multiple distinct usaw_lifters compete for the same <membership_number> shard key
+    for (const memKey of usawShardKeys) {
+        const res = await client.query(
+            `SELECT lifter_id, athlete_name, internal_id, membership_number
+             FROM public.usaw_lifters
+             WHERE membership_number::text = $1
+             ORDER BY lifter_id ASC`,
+            [memKey]
+        );
+        const rows = res.rows || [];
+        if (rows.length >= 2) {
+            const conflictingLifterIds = rows.map(r => r.lifter_id);
+            const conflictingInternalIds = [...new Set(
+                rows
+                    .map(r => r.internal_id)
+                    .filter(v => v !== null && v !== undefined && String(v).trim() !== '')
+                    .map(v => String(v).trim())
+            )];
+            const staged = await stageConflictingShardAlert(client, {
+                shardKey: memKey,
+                conflictReason: 'shared_membership_shard_key',
+                usawProfiles: rows,
+                conflictingLifterIds,
+                conflictingInternalIds
+            });
+            alerts.push(staged);
+        }
+    }
+
+    // 2. Check whether this shard aggregates multiple distinct USAW internal_ids without a verified manual merge
+    const profiles = Array.isArray(usawProfiles) ? usawProfiles : [];
+    const distinctInternalIds = [...new Set(
+        profiles
+            .map(p => p?.internal_id)
+            .filter(v => v !== null && v !== undefined && String(v).trim() !== '')
+            .map(v => String(v).trim())
+    )];
+    if (distinctInternalIds.length >= 2 && !hasManualUsawMerge) {
+        const shardKey = usawShardKeys[0] || String(profiles[0]?.lifter_id || '');
+        const staged = await stageConflictingShardAlert(client, {
+            shardKey,
+            conflictReason: 'unverified_multi_internal_id_shard',
+            usawProfiles: profiles,
+            conflictingLifterIds: profiles.map(p => p?.lifter_id).filter(v => v !== null && v !== undefined),
+            conflictingInternalIds: distinctInternalIds
+        });
+        alerts.push(staged);
+    }
+
+    return alerts;
+}
+
 /**
  * THE ASSEMBLER - Phase 4.5 (UNIFIED SINGLE-QUERY)
  * Finalized logic to solve the 'relation not found' issue.
@@ -837,6 +1006,12 @@ async function generateAthlete(params, externalClient = null) {
                 COALESCE(ora.results, '[]'::jsonb) as owlcms_results,
                 COALESCE(ipa.profiles, '[]'::jsonb) as iwf_profiles,
                 COALESCE(upa.profiles, '[]'::jsonb) as usaw_profiles,
+                EXISTS (
+                    SELECT 1
+                    FROM athlete_aliases aa
+                    WHERE aa.usaw_lifter_id IN (SELECT id FROM all_usaw_internal_ids)
+                      AND COALESCE(aa.manual_override, false) = true
+                ) as has_manual_usaw_merge,
                 COALESCE(urn.rankings, '[]'::jsonb) as usaw_rankings,
                 idc.ids as shard_ids
             FROM (SELECT 1) dummy
@@ -965,27 +1140,7 @@ async function generateAthlete(params, externalClient = null) {
         const latestIwf = iwfRes.find(r => r.date);
 
         const usawProfiles = Array.isArray(row.usaw_profiles) ? row.usaw_profiles : [];
-        const seenUsawInternalIds = new Set();
-        const usawExternalLinks = [];
-        for (const p of usawProfiles) {
-            if (p && p.internal_id && !seenUsawInternalIds.has(String(p.internal_id))) {
-                seenUsawInternalIds.add(String(p.internal_id));
-                usawExternalLinks.push({
-                    type: 'usaw',
-                    url: `https://usaweightlifting.sport80.com/public/rankings/member/${p.internal_id}`,
-                    lifter_id: p.lifter_id,
-                    membership_number: p.membership_number || null
-                });
-            }
-        }
-        if (row.internal_id && !seenUsawInternalIds.has(String(row.internal_id))) {
-            usawExternalLinks.push({
-                type: 'usaw',
-                url: `https://usaweightlifting.sport80.com/public/rankings/member/${row.internal_id}`,
-                lifter_id: row.usaw_internal_id || null,
-                membership_number: row.membership_number || null
-            });
-        }
+        const usawExternalLinks = buildUsawExternalLinks(usawProfiles, row);
 
         const externalLinks = [
             ...(row.iwf_profiles || []).map(p => ({ type: 'iwf', url: p.url })),
@@ -1089,6 +1244,15 @@ async function generateAthlete(params, externalClient = null) {
 
         // Quad-Writer Shard generation using IDs collected in the query
         const shardIds = row.shard_ids || {};
+        try {
+            await detectAndStageShardConflicts(client, {
+                usawProfiles,
+                shardIds,
+                hasManualUsawMerge: Boolean(row.has_manual_usaw_merge)
+            });
+        } catch (conflictErr) {
+            console.warn(`[ASSEMBLER] Conflicting shard alert check failed (non-fatal): ${conflictErr.message}`);
+        }
         if (shardIds.usaw_ids) shardIds.usaw_ids.forEach(id => writeFile('usaw', id));
         if (shardIds.iwf_ids) shardIds.iwf_ids.forEach(id => writeFile('iwf', id));
         if (shardIds.internal_ids) shardIds.internal_ids.forEach(id => writeFile('internal', id));
@@ -1647,4 +1811,10 @@ async function generateMeet(params, externalClient = null) {
     }
 }
 
-module.exports = { generateAthlete, generateMeet, getMeetShardId };
+module.exports = {
+    generateAthlete,
+    generateMeet,
+    getMeetShardId,
+    buildUsawExternalLinks,
+    detectAndStageShardConflicts
+};

@@ -30,6 +30,28 @@ Evaluations are recorded in `public.athlete_linking_evaluations` keyed by `(sour
 ### 2.2 Telemetry & Provenance
 Evaluations must persist complete provenance in `evidence_breakdown` (demographic matching, token overlap, career performance deltas) alongside numeric confidence scores and algorithm version tags.
 
+### 2.3 Alias Separation Reviews & Proactive Conflict Alerts
+
+Reported combined profiles (across `external_profile_link`, `athlete_profile`,
+`athlete_name`, and `athlete_metadata`) and blocked USA Weightlifting (USAW)
+transitive collisions are staged in `public.admin_review_queue` with snapshots
+of their connected identity graph (`usaw_profiles`, `alias_edges`, and
+`candidate_alias_id`). Administrator resolution via `public.resolve_alias_review`
+validates the selected edge with row-level locks and atomically removes it,
+records its federation-qualified endpoints in `public.rejected_athlete_aliases`,
+updates matching evaluation rejection lists, queues affected athlete shards, and
+finalizes the review and any linked issue ticket. An alias trigger blocks
+automatic (`manual_override = false`) re-insertion of rejected pairs while
+allowing explicit administrator `manual_override = true` to un-reject.
+Verification without separation leaves the graph unchanged, and mixed-issue
+tickets remain `under_review` for manual completion.
+
+Proactive non-blocking alerts also stage deduplicated `PENDING` tickets in
+`public.admin_review_queue` when 2+ distinct `usaw_lifters` share a
+`membership_number` (`category = 'shared_membership_number'`) or when shard
+generation in `scripts/production/assembler.js` detects a shared membership
+shard key or an unverified multi-`internal_id` shard (`category = 'conflicting_shard_write'`).
+
 ---
 
 ## 3. Universal Demographic Anchoring & Peer Parity

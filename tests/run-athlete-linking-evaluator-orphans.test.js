@@ -1,6 +1,9 @@
 const {
     lookupAthleteProfileById,
-    handleMissingSourceEvaluation
+    handleMissingSourceEvaluation,
+    shouldSkipBroadBlacklist,
+    insertAlias,
+    updateEvaluationIfUnchanged
 } = require('../scripts/production/run-athlete-linking-evaluator.js');
 
 function createMockSupabaseClient(responsesByTable = {}, deleteResponse = { error: null }) {
@@ -37,6 +40,51 @@ function createMockSupabaseClient(responsesByTable = {}, deleteResponse = { erro
 }
 
 describe('run-athlete-linking-evaluator orphan lookup & pruning safety', () => {
+    describe('alias rejection safeguards', () => {
+        test('does not reevaluate a broad blacklist, including targeted runs', () => {
+            expect(shouldSkipBroadBlacklist({ is_blacklisted: true }, new Set())).toBe(true);
+            expect(shouldSkipBroadBlacklist({ is_blacklisted: true }, new Set([12]))).toBe(false);
+            expect(shouldSkipBroadBlacklist({ is_blacklisted: false }, new Set())).toBe(false);
+        });
+
+        test.each([
+            [{ data: [], error: null }, false, false],
+            [{ data: [{ id: 'edge' }], error: null }, true, false],
+            [{ data: null, error: { code: '23505' } }, false, true],
+            [{ data: null, error: { code: '23514' } }, false, false]
+        ])('distinguishes inserted, duplicate, and rejected edges', async (response, inserted, alreadyExists) => {
+            const select = jest.fn().mockResolvedValue(response);
+            const insert = jest.fn().mockReturnValue({ select });
+            const client = { from: jest.fn().mockReturnValue({ insert }) };
+            const result = await insertAlias(client, { usaw_lifter_id: 1, iwf_db_lifter_id: 2 });
+            expect(result).toMatchObject({ inserted, alreadyExists });
+        });
+
+        test('preserves a concurrently changed evaluation', async () => {
+            const select = jest.fn().mockResolvedValue({ data: [], error: null });
+            const query = { eq: jest.fn(), select };
+            query.eq.mockReturnValue(query);
+            const client = { from: jest.fn().mockReturnValue({ update: jest.fn().mockReturnValue(query) }) };
+            const updated = await updateEvaluationIfUnchanged(client, {
+                evaluation_id: 7,
+                updated_at: '2026-12-10T00:00:00Z'
+            }, { status: 'MATCHED' });
+            expect(updated).toBe(false);
+            expect(query.eq).toHaveBeenCalledWith('updated_at', '2026-12-10T00:00:00Z');
+        });
+
+        test('surfaces evaluation update errors', async () => {
+            const query = { eq: jest.fn(), select: jest.fn().mockResolvedValue({
+                data: null, error: { message: 'update failed' }
+            }) };
+            query.eq.mockReturnValue(query);
+            const client = { from: jest.fn().mockReturnValue({ update: jest.fn().mockReturnValue(query) }) };
+            await expect(updateEvaluationIfUnchanged(client, {
+                evaluation_id: 7, updated_at: '2026-12-10T00:00:00Z'
+            }, { status: 'MATCHED' })).rejects.toThrow('update failed');
+        });
+    });
+
     describe('lookupAthleteProfileById', () => {
         test('returns profile when USAW athlete exists in distinct_usaw_lifters_view', async () => {
             const client = createMockSupabaseClient({

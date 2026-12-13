@@ -2,6 +2,14 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Added] - 2026-12-12 (Eastern Standard Time)
+
+- **Transactional Alias Separation Reviews, Multi-Link `internal_id` Exposure, and Proactive Conflict Alerts**:
+  - Finalized the owner-run Structured Query Language (SQL) migration `migrations/add_alias_review_resolution.sql` to accept `external_profile_link` reports, stage combined-athlete reports across all athlete-level target types (`external_profile_link`, `athlete_profile`, `athlete_name`, `athlete_metadata`), snapshot connected `usaw_profiles`, `alias_edges`, and `candidate_alias_id`, enrich `usaw_transitive_collision` evidence with `proposing_linker` and `algorithm_version`, and resolve reviews transactionally via `public.resolve_alias_review` (`APPROVE_SEPARATION` / `VERIFY_NO_CHANGE`).
+  - Added `public.rejected_athlete_aliases` to block automatic re-linking of separated pairs (while allowing explicit administrator `manual_override = true` to un-reject) and added the non-blocking `shared_membership_number` alert trigger on `public.usaw_lifters`.
+  - Updated `scripts/production/assembler.js` so every USA Weightlifting (USAW) `external_links` entry includes `internal_id` alongside `url`, `lifter_id`, and `membership_number`, and added non-fatal `conflicting_shard_write` alerting during shard generation.
+  - Updated `scripts/production/run-athlete-linking-evaluator.js` to honor broad blacklists on targeted runs, detect guard-blocked alias inserts, and preserve concurrent evaluation changes. Added Jest unit tests (`tests/run-athlete-linking-evaluator-orphans.test.js`, `tests/assembler-alias-alerts.test.js`), updated `tests/alias-review-resolution.sql`, and documented the contract in `SCHEMA.md` and `ARCHITECTURE.md`.
+
 ## [Added] - 2026-12-08 (Eastern Standard Time)
 
 - **Universal Event-Driven Admin Script Queue via PostgreSQL `LISTEN`/`NOTIFY` (`migrations/create_admin_script_runs_table.sql`, `scripts/production/lib/admin-script-worker.js`, `scripts/production/owlcms-event-daemon.js`, `tests/admin-script-worker.test.js`, `ARCHITECTURE.md`, `SCHEMA.md`)**:

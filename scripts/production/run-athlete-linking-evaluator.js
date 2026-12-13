@@ -88,6 +88,28 @@ function makeExistingAliasKey(fedA, idA, fedB, idB) {
     return null;
 }
 
+function shouldSkipBroadBlacklist(task, rejectedCandidateIds) {
+    return task.is_blacklisted === true && rejectedCandidateIds.size === 0;
+}
+
+async function insertAlias(client, payload) {
+    const { data, error } = await client.from('athlete_aliases').insert(payload).select('id');
+    if (error) {
+        return { inserted: false, alreadyExists: error.code === '23505', error };
+    }
+    return { inserted: Array.isArray(data) && data.length === 1, alreadyExists: false, error: null };
+}
+
+async function updateEvaluationIfUnchanged(client, task, updates) {
+    const { data, error } = await client.from('athlete_linking_evaluations')
+        .update(updates)
+        .eq('evaluation_id', task.evaluation_id)
+        .eq('updated_at', task.updated_at)
+        .select('evaluation_id');
+    if (error) throw new Error(`Failed to update evaluation ${task.evaluation_id}: ${error.message}`);
+    return Array.isArray(data) && data.length === 1;
+}
+
 function mapRawRowToProfile(fedCode, row) {
     if (!row) return null;
     if (fedCode === 'IWF') {
@@ -570,7 +592,7 @@ async function main() {
         );
 
         // Preserve legacy broad-blacklisted rows that have no per-candidate rejection list
-        if (isReEvaluate && !targetAthleteId && task.is_blacklisted === true && rejectedCandidateIds.size === 0) {
+        if (shouldSkipBroadBlacklist(task, rejectedCandidateIds)) {
             if (isVerbose) {
                 console.log(`[Task ${task.evaluation_id}] Skipping blacklisted evaluation (is_blacklisted=true, no per-candidate list).`);
             }
@@ -842,20 +864,15 @@ async function main() {
                         aliasPayload.owlcms_lifter_id_2 = bestCandidate.id;
                     }
 
-                    const { error: aliasErr } = await supabase
-                        .from('athlete_aliases')
-                        .insert(aliasPayload);
-
-                    if (aliasErr && aliasErr.code !== '23505') {
-                        console.error(`    ⚠️ Failed to insert athlete_aliases row: ${aliasErr.message}`);
-                    } else if (aliasKey) {
-                        existingAliasesSet.add(aliasKey);
+                    const aliasResult = await insertAlias(supabase, aliasPayload);
+                    if (!aliasResult.inserted && !aliasResult.alreadyExists) {
+                        console.error(`    ⚠️ Alias was not inserted: ${aliasResult.error?.message || 'blocked by an alias guard'}. Evaluation remains unchanged.`);
+                        continue;
                     }
+                    if (aliasKey) existingAliasesSet.add(aliasKey);
                 }
 
-                await supabase
-                    .from('athlete_linking_evaluations')
-                    .update({
+                const updated = await updateEvaluationIfUnchanged(supabase, task, {
                         status: 'MATCHED',
                         target_athlete_id: bestCandidate.id,
                         confidence_score: bestScore,
@@ -872,8 +889,11 @@ async function main() {
                             rejected_candidate_ids: Array.from(rejectedCandidateIds)
                         },
                         evaluated_at: new Date().toISOString()
-                    })
-                    .eq('evaluation_id', task.evaluation_id);
+                    });
+                if (!updated) {
+                    console.warn(`  ⚠️ Evaluation ${task.evaluation_id} changed during processing; preserving its current state.`);
+                    continue;
+                }
             }
             matchedCount++;
         } else if (qualifyingList.length >= 1) {
@@ -903,9 +923,7 @@ async function main() {
             console.log(`     Evidence: ${reviewBreakdown.join(', ')}`);
 
             if (!isDryRun) {
-                await supabase
-                    .from('athlete_linking_evaluations')
-                    .update({
+                const updated = await updateEvaluationIfUnchanged(supabase, task, {
                         status: 'REVIEW_NEEDED',
                         target_athlete_id: top.candidate.id,
                         confidence_score: reviewScore,
@@ -922,8 +940,11 @@ async function main() {
                             rejected_candidate_ids: Array.from(rejectedCandidateIds)
                         },
                         evaluated_at: new Date().toISOString()
-                    })
-                    .eq('evaluation_id', task.evaluation_id);
+                    });
+                if (!updated) {
+                    console.warn(`  ⚠️ Evaluation ${task.evaluation_id} changed during processing; preserving its current state.`);
+                    continue;
+                }
             }
             reviewNeededCount++;
         } else {
@@ -964,9 +985,7 @@ async function main() {
                 console.log(`     Closest rejected: [${tCode}:${rc.id}] "${rc.name}" (${rc.birth_year || '?'}, ${rCountry}, Best: ${rTotal}) [${closestRejected.tier}] — ${rejectNote}`);
             }
             if (!isDryRun) {
-                await supabase
-                    .from('athlete_linking_evaluations')
-                    .update({
+                const updated = await updateEvaluationIfUnchanged(supabase, task, {
                         status: 'VETTED_ISOLATED',
                         confidence_score: 0,
                         algorithm_version: ALGORITHM_VERSION,
@@ -978,8 +997,11 @@ async function main() {
                             rejected_candidate_ids: Array.from(rejectedCandidateIds)
                         },
                         evaluated_at: new Date().toISOString()
-                    })
-                    .eq('evaluation_id', task.evaluation_id);
+                    });
+                if (!updated) {
+                    console.warn(`  ⚠️ Evaluation ${task.evaluation_id} changed during processing; preserving its current state.`);
+                    continue;
+                }
             }
             isolatedCount++;
         }
@@ -1018,5 +1040,8 @@ if (require.main === module) {
 module.exports = {
     lookupAthleteProfileById,
     handleMissingSourceEvaluation,
-    mapRawRowToProfile
+    mapRawRowToProfile,
+    shouldSkipBroadBlacklist,
+    insertAlias,
+    updateEvaluationIfUnchanged
 };

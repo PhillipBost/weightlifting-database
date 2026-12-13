@@ -584,13 +584,61 @@ Child rows representing each flagged profile, metadata field, or cross-source co
 | `id` | `uuid` | **PK**, DEFAULT `gen_random_uuid()` | Universally Unique Identifier (UUID) primary key |
 | `ticket_id` | `uuid` | NOT NULL, **FK** → `public.issue_tickets(id) ON DELETE CASCADE` | Parent ticket reference |
 | `target_data_source` | `text` | NOT NULL, CHECK `~ '^[a-z0-9_-]{2,32}$'` | Lowercase source slug for the specific flagged target |
-| `target_entity_type` | `text` | NOT NULL, CHECK `IN ('athlete_profile', 'athlete_name', 'athlete_metadata', 'meet_metadata', 'competition_result', 'missing_result')` | Target classification |
+| `target_entity_type` | `text` | NOT NULL, CHECK `IN ('athlete_profile', 'athlete_name', 'athlete_metadata', 'meet_metadata', 'competition_result', 'missing_result', 'external_profile_link')` | Target classification |
 | `target_entity_id` | `text` | CHECK `IS NULL OR btrim(target_entity_id) <> ''` | Canonical target identifier (nullable for `missing_result`) |
 | `issue_category` | `text` | NOT NULL, CHECK `IN ('incorrect_result_data', 'combined_same_name_athletes', 'split_athlete_profiles', 'name_spelling', 'missing_results', 'duplicate_result', 'privacy_rectification', 'privacy_erasure', 'other')` | Issue category including future General Data Protection Regulation (GDPR) categories |
 | `item_notes` | `text` | | Item-specific explanation or suggested correction |
 | `target_snapshot` | `jsonb` | NOT NULL, DEFAULT `'{}'::jsonb`, CHECK `jsonb_typeof(target_snapshot) = 'object'` | Immutable JavaScript Object Notation Binary (JSONB) snapshot of displayed fields at flag time |
 | `related_entities` | `jsonb` | NOT NULL, DEFAULT `'[]'::jsonb`, CHECK `jsonb_typeof(related_entities) = 'array'` | JavaScript Object Notation Binary (JSONB) array of Omnisearch-selected associated profiles or meets |
 | `created_at` | `timestamptz` | NOT NULL, DEFAULT `now()` | Creation timestamp |
+
+### Alias separation review & proactive conflict alerts
+
+The owner-run migration `migrations/add_alias_review_resolution.sql` stages
+`alias_decouple_review` for USA Weightlifting (USAW) combined-athlete reports
+(`issue_category = 'combined_same_name_athletes'`) across
+`external_profile_link`, `athlete_profile`, `athlete_name`, and
+`athlete_metadata`. It snapshots connected `usaw_profiles`, `alias_edges`
+(with `matching_evaluations`), and optional `candidate_alias_id` for both
+`alias_decouple_review` and `usaw_transitive_collision`. A reported profile
+whose identity cannot be uniquely established against `public.usaw_lifters` is
+staged with a null `primary_entity_id`, `identity_unresolved: true`, and no
+selectable edges. Other review categories still require a primary identifier.
+
+`public.rejected_athlete_aliases` stores the two sorted, federation-qualified
+endpoints, the review identifier, administrator, reason, and creation time.
+The alias trigger blocks automatic (`manual_override = false`) re-insertion of
+a stored pair (`ERRCODE = '23514'`), while explicit administrator
+`manual_override = true` clears the rejection entry. Only `service_role` can
+directly read the table; ordinary callers cannot modify it.
+
+`public.resolve_alias_review(p_review_id text, p_action text,
+p_selected_alias_id uuid, p_reason text, p_actor_id uuid)` accepts
+`APPROVE_SEPARATION` or `VERIFY_NO_CHANGE` (and legacy lowercase aliases).
+The selected alias is required only for `APPROVE_SEPARATION`. The actor must be
+an administrator; an authenticated caller must match `auth.uid()`, while a
+trusted `service_role` caller supplies `p_actor_id`. Separation validates the
+staged edge under row-level `FOR UPDATE` locks, records the rejected pair,
+calls `public.decouple_athlete_alias`, updates federation-qualified evaluations,
+queues affected athlete shards, and resolves the review and linked issue ticket
+in one transaction. A ticket closes (`resolved` or `verified_no_change`) only
+when all its items have resolved alias reviews; otherwise it remains
+`under_review` for manual completion. Ticket status changes are recorded in
+`public.issue_ticket_events`.
+
+Proactive alerts also stage deduplicated `PENDING` rows in
+`public.admin_review_queue` under:
+- `shared_membership_number`: triggered on `public.usaw_lifters` when 2+
+  distinct `lifter_id` rows share a non-null `membership_number`.
+- `conflicting_shard_write`: staged by `scripts/production/assembler.js` when
+  2+ distinct `usaw_lifters` compete for the same `<membership_number>` shard
+  key or when a shard aggregates 2+ distinct USAW `internal_id` values without
+  a verified `manual_override = true` alias.
+
+The migration requires the existing issue-ticketing, alias-guard, evaluation,
+shard-queue, and `RESOLVED` review-status migrations. The integration test
+`tests/alias-review-resolution.sql` is owner-run on a disposable database; it
+rolls back table changes but advances database sequences.
 
 ### `issue_ticket_events`
 
