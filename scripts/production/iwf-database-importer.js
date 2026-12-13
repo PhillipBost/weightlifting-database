@@ -1081,6 +1081,7 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
                 // Check for distinct IWF ID conflict (e.g. same athlete assigned two official IWF IDs across meets)
                 if (ath.iwf_lifter_id && match.iwf_lifters?.iwf_lifter_id &&
                     String(ath.iwf_lifter_id) !== String(match.iwf_lifters.iwf_lifter_id)) {
+                    let allowNameSyncAfterConflict = false;
                     try {
                         const conflictRes = await resolveIwfIdConflictViaBioPages(ath, match, scNormName, existingMeet, options, existingIwfQueueMap);
                         if (conflictRes.resolved) {
@@ -1124,6 +1125,9 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
                                 reason: conflictRes.reason,
                                 status: conflictRes.existingStatus
                             });
+                            if (conflictRes.existingStatus === 'APPROVED' || conflictRes.existingStatus === 'RESOLVED') {
+                                allowNameSyncAfterConflict = true;
+                            }
                         } else {
                             distinctMismatches++;
                         }
@@ -1132,7 +1136,7 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
                         summary.errors.push(`Conflict resolution IWF[${match.db_lifter_id}]: ${conflictErr.message}`);
                         console.error(`    ❌ Conflict resolution failed: ${conflictErr.message}`);
                     }
-                    continue;
+                    if (!allowNameSyncAfterConflict) continue;
                 }
 
                 const lifterNameDiffers = Boolean(scNormName && dbLifterName && scNormName !== dbLifterName);
