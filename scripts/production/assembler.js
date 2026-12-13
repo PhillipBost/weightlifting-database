@@ -1265,7 +1265,8 @@ async function generateAthlete(params, externalClient = null) {
                             'cj_lift_3', r.cj_3,
                             'best_cj', r.best_cj,
                             'cj_timestamps', jsonb_build_object('t1', r.cj_1_time, 't2', r.cj_2_time, 't3', r.cj_3_time),
-                            'total', r.total,
+                            'total', r.total
+                        ) || jsonb_build_object(
                             'sinclair', r.sinclair,
                             'robi', r.robi,
                             'gamx', r.gamx,
