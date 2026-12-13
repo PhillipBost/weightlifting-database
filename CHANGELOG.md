@@ -2,6 +2,14 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Changed] - 2026-12-13 (Eastern Standard Time)
+
+- **Verbatim International Weightlifting Federation (IWF) Athlete Name Preservation & Historical Refresh (`scripts/production/iwf-lifter-manager.js`, `scripts/production/iwf-results-importer.js`, `scripts/maintenance/refresh-iwf-verbatim-names.js`, `tests/iwf-verbatim-names.test.js`)**:
+  - Updated `normalizeName()` in `scripts/production/iwf-lifter-manager.js` to stop reordering `"LASTNAME Firstname"` tokens or moving suffixes, preserving exact International Weightlifting Federation (IWF) token order and casing verbatim (only collapsing repeated whitespace and stripping parenthesized 3-letter country code artifacts such as `(USA)` without stripping legitimate 3-letter surnames).
+  - Added order-independent token-permutation matching (`getTokenSetKey()`) in `findOrCreateLifter()` so verbatim scraped names match legacy reordered `iwf_lifters` rows without creating duplicate profiles during transition, and updated `syncExistingLifterMetadata()` to perform case-sensitive comparisons.
+  - Updated `mapAthleteToResultRecord()` in `scripts/production/iwf-results-importer.js` to store each competition's verbatim scraped name on `iwf_meet_results.lifter_name`.
+  - Added the default-dry-run historical refresh script `scripts/maintenance/refresh-iwf-verbatim-names.js` (supporting `--event-id`, `--year`, `--from-year`/`--to-year`, `--offset`, `--limit`, `--live`) to re-scrape International Weightlifting Federation (IWF) events, restore verbatim `iwf_meet_results.lifter_name` per meet (respecting `manual_override = true`), and sync `iwf_lifters.athlete_name` from each lifter's chronologically latest competition, with Jest unit tests in `tests/iwf-verbatim-names.test.js`.
+
 ## [Fixed] - 2026-12-12 (Eastern Standard Time)
 
 - **Chronological `historical_names` Date Normalization & Per-Federation Source/Kind Attribution in Athlete Static Shards (`scripts/production/assembler.js`, `tests/assembler-historical-names.test.js`, `scripts/production/verify-historical-names-shards.js`)**:

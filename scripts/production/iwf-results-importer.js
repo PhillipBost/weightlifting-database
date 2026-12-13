@@ -136,7 +136,7 @@ function mapAthleteToResultRecord(athlete, meetId, lifter, meetInfo) {
         date: meetInfo.Date || null,
         age_category: athlete.age_category || 'Senior',  // Default to Senior if not specified
         weight_class: athlete.weight_class || null,
-        lifter_name: lifter.athlete_name || null,
+        lifter_name: lifterManager.normalizeName(athlete.name || athlete.athlete_name || '') || lifter.athlete_name || null,
         body_weight_kg: athlete.body_weight || null,
 
         // Athlete data with fallbacks from lifter record

@@ -252,102 +252,27 @@ function mapCountryCodeToName(code) {
 }
 
 /**
- * Normalize athlete name for storage
- * Converts "LASTNAME Firstname" → "Firstname LASTNAME" format
- * Handles compound last names (e.g., "FELIX DA SILVA Thiago" → "Thiago FELIX DA SILVA")
- * Handles suffixes (Jr, Sr, II, III, IV, etc.)
- * Removes country codes that leaked from extraction
+ * Clean scraped IWF athlete name for verbatim storage.
+ * Preserves exact IWF token order, casing, punctuation, and suffixes as printed on IWF results.
+ * Only trims outer whitespace, collapses repeated internal whitespace, and strips any leaked
+ * parenthesized 3-letter country code suffix (e.g., "(USA)").
  *
- * Detection logic:
- * - Extract and preserve suffixes (Jr, Sr, II, III, etc.)
- * - Remove any 3-letter all-caps country codes
- * - Find first mixed-case word (that's the first name)
- * - Everything else is last name
- * - Append suffix at end
- *
- * @param {string} name - Athlete name from IWF results (e.g., "WANG Hao", "AGAD Fernando Jr", "FELIX DA SILVA Thiago")
- * @returns {string} - Formatted name as "Firstname LASTNAME" or "Firstname LASTNAME Jr"
+ * @param {string} name - Raw athlete name from IWF results (e.g., "WANG Hao", "PEARN KRISTEN LEANNE")
+ * @returns {string} - Verbatim cleaned name
  */
 function normalizeName(name) {
     if (!name || typeof name !== 'string') {
         return '';
     }
 
-    let trimmed = name.trim();
-    if (!trimmed) {
+    let cleaned = name.replace(/\s+/g, ' ').trim();
+    if (!cleaned) {
         return '';
     }
 
-    // Step 1: Extract and remove suffixes (Jr, Sr, II, III, IV, V, VI, VII, VIII, IX, X, etc.)
-    let suffix = null;
-    const suffixPattern = /\s+(Jr\.?|Sr\.?|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII)(?:\s|$)/i;
-    const suffixMatch = trimmed.match(suffixPattern);
-    if (suffixMatch) {
-        suffix = suffixMatch[1].replace(/\.$/, '');  // Remove trailing dot if present
-        trimmed = trimmed.replace(suffixPattern, ' ').trim();
-    }
-
-    // Step 2: Remove trailing 3-letter country codes (leaked from extraction)
-    trimmed = trimmed.replace(/\s+(?:[A-Z]{3}\s+)?\([A-Z]{3}\)\s*$/, '').trim();
-    const trailingCodeMatch = trimmed.match(/\s+([A-Z]{3})$/);
-    if (trailingCodeMatch && mapCountryCodeToName(trailingCodeMatch[1])) {
-        trimmed = trimmed.slice(0, -trailingCodeMatch[0].length).trim();
-    }
-
-    // Step 3: Split into parts
-    const parts = trimmed.split(/\s+/).filter(p => p.length > 0);
-    if (parts.length === 0) {
-        return '';
-    }
-
-    // If only one word, return as-is (plus suffix if present)
-    if (parts.length === 1) {
-        return suffix ? `${parts[0]} ${suffix}` : parts[0];
-    }
-
-    // Step 4: Detect LASTNAME position using IWF naming pattern
-    // IWF format: LASTNAME FirstNames/Initials
-    // LASTNAME = first word if mixed-case, OR consecutive all-caps words >1 char until hitting initial or mixed-case
-    let lastNameEndIndex = 0;
-    const firstWord = parts[0];
-    const hasUpper = /[A-Z]/.test(firstWord);
-    const hasLower = /[a-z]/.test(firstWord);
-    
-    if (hasUpper && hasLower) {
-        // First word is mixed-case (e.g., AlQAHTANI) → it's the LASTNAME
-        lastNameEndIndex = 1;
-    } else {
-        // Collect consecutive all-caps multi-character words
-        for (let i = 0; i < parts.length; i++) {
-            const word = parts[i];
-            const isAllCaps = word.toUpperCase() === word;
-            const isMultiChar = word.length > 1;
-            
-            if (isAllCaps && isMultiChar) {
-                // This is part of LASTNAME
-                lastNameEndIndex = i + 1;
-            } else {
-                // Stop at first single-letter word (initial) or mixed-case word
-                break;
-            }
-        }
-    }
-    
-    let finalName = trimmed;  // Default: keep as-is
-
-    // Step 5: Rearrange: move LASTNAME to end
-    if (lastNameEndIndex > 0 && lastNameEndIndex < parts.length) {
-        const lastName = parts.slice(0, lastNameEndIndex).join(' ');
-        const givenName = parts.slice(lastNameEndIndex).join(' ');
-        finalName = `${givenName} ${lastName}`;
-    }
-
-    // Step 6: Add suffix back at the end
-    if (suffix) {
-        finalName = `${finalName} ${suffix}`;
-    }
-
-    return finalName;
+    // Strip only explicit parenthesized 3-letter country code artifacts (e.g. "NAME (USA)")
+    cleaned = cleaned.replace(/\s+\([A-Z]{3}\)\s*$/, '').trim();
+    return cleaned;
 }
 
 /**
@@ -361,7 +286,20 @@ function getMatchKey(name) {
     if (!name || typeof name !== 'string') {
         return '';
     }
-    return name.toUpperCase().trim();
+    return name.replace(/\s+/g, ' ').trim().toUpperCase();
+}
+
+/**
+ * Order-independent token key for matching verbatim IWF names ("WANG Hao")
+ * against legacy reordered database rows ("Hao WANG") without creating duplicates.
+ *
+ * @param {string} name
+ * @returns {string}
+ */
+function getTokenSetKey(name) {
+    const key = getMatchKey(name);
+    if (!key) return '';
+    return key.split(/\s+/).filter(Boolean).sort().join(' ');
 }
 
 /**
@@ -410,7 +348,7 @@ function isTokenSubsetMatch(nameA, nameB) {
  */
 async function syncExistingLifterMetadata(existingLifter, normalizedName, matchKey, iWFLifterId, iWFAthleteUrl) {
     const updateData = {};
-    if (getMatchKey(existingLifter.athlete_name) !== matchKey) {
+    if ((existingLifter.athlete_name || '').trim() !== normalizedName) {
         updateData.athlete_name = normalizedName;
         console.log(`[Lifter Manager] Updated athlete name (ID: ${existingLifter.db_lifter_id}): "${existingLifter.athlete_name}" -> "${normalizedName}"`);
         existingLifter.athlete_name = normalizedName;
@@ -444,7 +382,7 @@ async function findOrCreateLifter(name, country, birthYear, gender, iWFLifterId,
         return null;
     }
 
-    // Normalize name format (converts "LASTNAME Firstname" → "Firstname LASTNAME" with mixed case preserved)
+    // Clean name verbatim (preserves exact IWF token order and casing)
     const normalizedName = normalizeName(name);
 
     if (!normalizedName) {
@@ -452,8 +390,9 @@ async function findOrCreateLifter(name, country, birthYear, gender, iWFLifterId,
         return null;
     }
 
-    // Get uppercase version for case-insensitive matching
+    // Get uppercase and order-independent token-set keys for matching
     const matchKey = getMatchKey(normalizedName);
+    const tokenSetKey = getTokenSetKey(normalizedName);
 
     // Get country name from code
     const countryName = mapCountryCodeToName(country);
@@ -491,10 +430,12 @@ async function findOrCreateLifter(name, country, birthYear, gender, iWFLifterId,
         let existingLifter = null;
 
         if (liftersInCountry && liftersInCountry.length > 0) {
-            // First priority: match by name + country + birth_year (if birth_year available)
+            // First priority: match by exact name (or exact token permutation) + country + birth_year
             if (birthYear) {
                 existingLifter = liftersInCountry.find(
                     lifter => getMatchKey(lifter.athlete_name) === matchKey && lifter.birth_year === birthYear
+                ) || liftersInCountry.find(
+                    lifter => getTokenSetKey(lifter.athlete_name) === tokenSetKey && lifter.birth_year === birthYear
                 );
 
                 if (existingLifter) {
@@ -502,11 +443,16 @@ async function findOrCreateLifter(name, country, birthYear, gender, iWFLifterId,
                 }
             }
 
-            // Fallback: match by name + country only (if no birth_year match found)
+            // Fallback: match by exact name (or exact token permutation) + country only (if no birth_year match found)
             if (!existingLifter) {
-                const nameMatches = liftersInCountry.filter(
+                let nameMatches = liftersInCountry.filter(
                     lifter => getMatchKey(lifter.athlete_name) === matchKey
                 );
+                if (nameMatches.length === 0 && tokenSetKey) {
+                    nameMatches = liftersInCountry.filter(
+                        lifter => getTokenSetKey(lifter.athlete_name) === tokenSetKey
+                    );
+                }
 
                 if (nameMatches.length > 0) {
                     existingLifter = nameMatches[0];
@@ -555,7 +501,7 @@ async function findOrCreateLifter(name, country, birthYear, gender, iWFLifterId,
 
         // Step 3: If not found by IWF ID or name+country, create new lifter
         const newLifterData = {
-            athlete_name: normalizedName,      // Store as "Firstname LASTNAME" format
+            athlete_name: normalizedName,      // Store verbatim IWF name
             gender: gender || null,
             birth_year: birthYear || null,
             country_code: country,              // 3-letter code (USA, CHN, etc.)
@@ -616,5 +562,6 @@ module.exports = {
     findOrCreateLifter,
     normalizeName,
     getMatchKey,
+    getTokenSetKey,
     mapCountryCodeToName
 };
