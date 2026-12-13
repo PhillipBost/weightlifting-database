@@ -8,8 +8,8 @@
  *
  * Safety Guarantees:
  *   - Default-safe DRY RUN unless `--live` is explicitly passed
- *   - Preserves all primary keys, foreign keys, `athlete_aliases`, and `manual_override = true` rows
- *   - Only updates `lifter_name` / `athlete_name` (never modifies lift attempts, totals, or analytics)
+ *   - Preserves all primary keys, foreign keys, and `athlete_aliases`
+ *   - Only updates `lifter_name` / `athlete_name` (never modifies lift attempts, totals, or analytics; updates names even when `manual_override = true`)
  *   - Shares a single Puppeteer browser session across all meets
  *
  * Usage:
@@ -272,11 +272,6 @@ async function run() {
                     }
                     usedResultIds.add(match.db_result_id);
                     stats.results_matched++;
-
-                    if (match.manual_override === true) {
-                        stats.results_locked_skipped++;
-                        continue;
-                    }
 
                     const currentName = String(match.lifter_name || '').trim();
                     if (currentName === verbatimName) {

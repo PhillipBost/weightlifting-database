@@ -4,6 +4,10 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Changed] - 2026-12-13 (Eastern Standard Time)
 
+- **International Weightlifting Federation (IWF) `--sync-names` Performance, Diagnostics, & `manual_override` Decoupling (`scripts/production/iwf-database-importer.js`, `scripts/maintenance/refresh-iwf-verbatim-names.js`)**:
+  - Decoupled verbatim athlete name updates from `manual_override = true` in both `--sync-names` (`scripts/production/iwf-database-importer.js`) and `scripts/maintenance/refresh-iwf-verbatim-names.js` so administrator-locked lift attempts/totals do not block verbatim name updates.
+  - Batch-prefetched historical `iwf_meet_results` rows by `db_lifter_id` in chunked queries upfront during `--sync-names` (eliminating hundreds of sequential per-athlete queries per meet), switched name comparisons to case-sensitive equality so casing differences are restored verbatim, and logged full `previouslyResolved` review-queue details (`queue_id`, `status`, conflict source, and athlete identifiers) in both console output and `__IWF_SUMMARY_JSON__`.
+
 - **Keyset Pagination & Primary-Key Disambiguation in Bulk Shard Re-Seed (`scripts/production/seed.js`, `scripts/production/assembler.js`, `scripts/production/verify-historical-names-shards.js`)**:
   - Added explicit `iwf_db_lifter_id` support to `generateAthlete()` in `scripts/production/assembler.js` alongside `usaw_lifter_id` so internal primary keys bypass ambiguous `iwf_lifter_id OR db_lifter_id` lookups.
   - Updated `scripts/production/seed.js` to pass `{ usaw_lifter_id: row.lifter_id }` in Pass 1 and `{ iwf_db_lifter_id: row.db_lifter_id }` in Pass 2 (eliminating numeric `lifter_id`/`membership_number` and `db_lifter_id`/`iwf_lifter_id` collisions that skipped live athletes during bulk re-seeding) and switched all three passes to keyset pagination (`WHERE id > $1 ORDER BY id ASC LIMIT $2`).

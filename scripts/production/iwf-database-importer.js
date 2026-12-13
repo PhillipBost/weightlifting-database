@@ -528,6 +528,10 @@ async function checkCrossMeetIwfDuplicates(ath, match, scNormName, iwfLiftersByC
                     db_lifter_id: dbLifterId,
                     db_iwf_id: dbIwfId,
                     scraped_iwf_id: candEntityId,
+                    other_db_lifter_id: other.db_lifter_id,
+                    other_name: other.athlete_name,
+                    queue_id: queued.id,
+                    source: 'cross_meet_duplicate',
                     reason: st === 'PENDING' ? 'Already in admin_review_queue (PENDING)' : `Previously resolved (${st})`,
                     status: st
                 };
@@ -966,6 +970,37 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
                 }
             }
 
+            // Batch-prefetch all historical iwf_meet_results rows for lifters in this meet
+            // (eliminates ~500 sequential per-athlete Supabase queries and allows instant in-memory skipping)
+            const meetDbLifterIds = [...new Set(existingDbScorecards.map(r => r.db_lifter_id).filter(Boolean))];
+            const historicalResultsByLifterId = new Map();
+            let prefetchFailed = false;
+            for (let i = 0; i < meetDbLifterIds.length; i += 200) {
+                const chunk = meetDbLifterIds.slice(i, i + 200);
+                let rPage = 0;
+                while (true) {
+                    const { data: histRows, error: histErr } = await config.supabaseIWF
+                        .from('iwf_meet_results')
+                        .select('db_result_id, db_lifter_id, lifter_name')
+                        .in('db_lifter_id', chunk)
+                        .range(rPage * 1000, (rPage + 1) * 1000 - 1);
+                    if (histErr) {
+                        prefetchFailed = true;
+                        console.warn(`  ⚠️ Failed batch-prefetching historical results: ${histErr.message}`);
+                        break;
+                    }
+                    if (!histRows || histRows.length === 0) break;
+                    for (const hr of histRows) {
+                        if (!historicalResultsByLifterId.has(hr.db_lifter_id)) {
+                            historicalResultsByLifterId.set(hr.db_lifter_id, []);
+                        }
+                        historicalResultsByLifterId.get(hr.db_lifter_id).push(hr);
+                    }
+                    if (histRows.length < 1000) break;
+                    rPage++;
+                }
+            }
+
             const updatedAthletes = [];
             const flaggedForReview = [];
             const alreadyInQueue = [];
@@ -1038,18 +1073,7 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
                     }
                     continue;
                 }
-                if (match.manual_override === true) {
-                    lockedSkipped++;
-                    lockedAthletes.push({
-                        db_result_id: match.db_result_id,
-                        db_lifter_id: match.db_lifter_id,
-                        lifter_name: match.lifter_name || match.iwf_lifters?.athlete_name || 'Unknown',
-                        scraped_name: ath.name || ath.athlete_name || 'Unknown',
-                        weight_class: match.weight_class || ath.weight_class || 'N/A'
-                    });
-                    continue;
-                }
-
+                // Note: manual_override locks lift attempts/totals, not verbatim athlete names.
                 const scNormName = lifterManager.normalizeName ? lifterManager.normalizeName(ath.name || '') : (ath.name || '').trim();
                 const dbLifterName = (match.iwf_lifters?.athlete_name || '').trim();
                 const dbResultName = (match.lifter_name || '').trim();
@@ -1084,6 +1108,8 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
                                 db_lifter_id: match.db_lifter_id,
                                 db_iwf_id: match.iwf_lifters?.iwf_lifter_id,
                                 scraped_iwf_id: ath.iwf_lifter_id,
+                                queue_id: conflictRes.existingQueueId || null,
+                                source: 'direct_iwf_id_conflict',
                                 reason: conflictRes.reason,
                                 status: conflictRes.existingStatus
                             });
@@ -1093,6 +1119,8 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
                                 db_lifter_id: match.db_lifter_id,
                                 db_iwf_id: match.iwf_lifters?.iwf_lifter_id,
                                 scraped_iwf_id: ath.iwf_lifter_id,
+                                queue_id: conflictRes.existingQueueId || null,
+                                source: 'direct_iwf_id_conflict',
                                 reason: conflictRes.reason,
                                 status: conflictRes.existingStatus
                             });
@@ -1107,17 +1135,21 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
                     continue;
                 }
 
-                const lifterNameDiffers = scNormName && dbLifterName && scNormName.toLowerCase() !== dbLifterName.toLowerCase();
-                const currentResultDiffers = scNormName && dbResultName && scNormName.toLowerCase() !== dbResultName.toLowerCase();
+                const lifterNameDiffers = Boolean(scNormName && dbLifterName && scNormName !== dbLifterName);
+                const currentResultDiffers = Boolean(scNormName && dbResultName && scNormName !== dbResultName);
 
-                // Check all non-locked historical iwf_meet_results rows for this db_lifter_id
+                // Check all historical iwf_meet_results rows for this db_lifter_id from batch prefetch
                 let mismatchedResultIds = [];
-                if (match.db_lifter_id && scNormName) {
+                if (match.db_lifter_id && scNormName && !prefetchFailed) {
+                    const allLifterResults = historicalResultsByLifterId.get(match.db_lifter_id) || [];
+                    mismatchedResultIds = allLifterResults
+                        .filter(r => (r.lifter_name || '').trim() !== scNormName)
+                        .map(r => r.db_result_id);
+                } else if (match.db_lifter_id && scNormName) {
                     const { data: allLifterResults, error: histErr } = await config.supabaseIWF
                         .from('iwf_meet_results')
                         .select('db_result_id, lifter_name')
-                        .eq('db_lifter_id', match.db_lifter_id)
-                        .or('manual_override.is.null,manual_override.eq.false');
+                        .eq('db_lifter_id', match.db_lifter_id);
                     if (histErr) {
                         console.warn(`    ⚠️ Failed checking historical results for IWF[${match.db_lifter_id}]: ${histErr.message}`);
                         if (currentResultDiffers && match.db_result_id) {
@@ -1125,7 +1157,7 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
                         }
                     } else {
                         mismatchedResultIds = (allLifterResults || [])
-                            .filter(r => (r.lifter_name || '').trim().toLowerCase() !== scNormName.toLowerCase())
+                            .filter(r => (r.lifter_name || '').trim() !== scNormName)
                             .map(r => r.db_result_id);
                     }
                 } else if (currentResultDiffers && match.db_result_id) {
@@ -1171,6 +1203,7 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
                             console.error(`    ❌ Failed updating iwf_lifters[${match.db_lifter_id}]: ${lifterErr.message}`);
                             continue;
                         }
+                        if (match.iwf_lifters) match.iwf_lifters.athlete_name = scNormName;
                     }
                     if (mismatchedResultIds.length > 0) {
                         const { error: resErr } = await config.supabaseIWF
@@ -1182,6 +1215,13 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
                             summary.errors.push(`iwf_meet_results[${match.db_lifter_id}]: ${resErr.message}`);
                             console.error(`    ❌ Failed updating iwf_meet_results for IWF[${match.db_lifter_id}]: ${resErr.message}`);
                             continue;
+                        }
+                        const cachedRows = historicalResultsByLifterId.get(match.db_lifter_id);
+                        if (cachedRows) {
+                            const updatedSet = new Set(mismatchedResultIds);
+                            for (const cr of cachedRows) {
+                                if (updatedSet.has(cr.db_result_id)) cr.lifter_name = scNormName;
+                            }
                         }
                     }
                     console.log(`      ✅ Updated in database`);
@@ -1230,7 +1270,17 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
             if (alreadyInQueue.length > 0) {
                 console.log(`\n  ℹ️  Already in Review Queue (pending):`);
                 alreadyInQueue.forEach((f, idx) => {
-                    console.log(`     ${idx + 1}. "${f.name}" (DB #${f.db_lifter_id} / IWF ${f.db_iwf_id} vs IWF ${f.scraped_iwf_id}) [${f.status}] — ${f.reason}`);
+                    const qTag = f.queue_id ? `Queue #${f.queue_id}, ` : '';
+                    console.log(`     ${idx + 1}. "${f.name}" (DB #${f.db_lifter_id} / IWF ${f.db_iwf_id || 'N/A'} vs IWF ${f.scraped_iwf_id || 'N/A'}) [${qTag}${f.status}] — ${f.reason}`);
+                });
+            }
+            if (previouslyResolved.length > 0) {
+                console.log(`\n  📜 Previously Resolved in admin_review_queue (${previouslyResolved.length}):`);
+                previouslyResolved.forEach((f, idx) => {
+                    const qTag = f.queue_id ? `Queue #${f.queue_id}, ` : '';
+                    const srcTag = f.source === 'direct_iwf_id_conflict' ? 'direct IWF ID conflict' : 'cross-meet candidate';
+                    const otherTag = f.other_db_lifter_id ? ` vs DB #${f.other_db_lifter_id} ("${f.other_name || 'Unknown'}")` : ` vs IWF ${f.scraped_iwf_id || 'N/A'}`;
+                    console.log(`     ${idx + 1}. "${f.name}" (DB #${f.db_lifter_id} / IWF ${f.db_iwf_id || 'N/A'}${otherTag}) [${qTag}${f.status}, ${srcTag}] — ${f.reason}`);
                 });
             }
             if (unmatchedAthletes.length > 0) {
@@ -1268,6 +1318,7 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
                 updatedAthletes,
                 flaggedForReview,
                 alreadyInQueue,
+                previouslyResolved,
                 unmatchedAthletes,
                 lockedAthletes
             };
