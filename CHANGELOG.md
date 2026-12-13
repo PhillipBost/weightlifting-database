@@ -2,6 +2,13 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2026-12-12 (Eastern Standard Time)
+
+- **Chronological `historical_names` Date Normalization & Per-Federation Source/Kind Attribution in Athlete Static Shards (`scripts/production/assembler.js`, `tests/assembler-historical-names.test.js`, `scripts/production/verify-historical-names-shards.js`)**:
+  - Replaced raw string date comparisons in `scripts/production/assembler.js` with a Coordinated Universal Time (UTC) calendar-validated parser (`parseResultDateToIso`) that parses International Weightlifting Federation (IWF) `"Mon DD, YYYY"` strings, International Organization for Standardization (ISO) `YYYY-MM-DD` dates, and alternate formats before computing `first_seen`/`last_seen` bounds, normalizing all `historical_names` dates to International Organization for Standardization (ISO) `YYYY-MM-DD` and enforcing `first_seen <= last_seen` and `start_year <= end_year`.
+  - Refactored `historical_names` generation into `buildHistoricalNamesByShard()`, computing name variants separately per federation (`usaw`, `iwf`, Open Weightlifting Competition Management System (`owlcms`)), tagging every entry with explicit `source` (`'usaw' | 'iwf' | 'owlcms'`) and `kind` (`'former' | 'federation_name'`), suppressing case-only and whitespace-only cross-federation differences, honoring resolved/approved `public.admin_review_queue` `display_former_name` overrides, and generating shard-specific `historical_names` in `writeFile()` so International Weightlifting Federation (IWF) and Open Weightlifting Competition Management System (OWLCMS) shards never emit their own primary display name in `historical_names`.
+  - Added `lifter_name` to `owlcms_results_agg` via `owlcms_lifters`, added Jest unit tests in `tests/assembler-historical-names.test.js`, and added the read-only post-rebuild shard verifier `scripts/production/verify-historical-names-shards.js`.
+
 ## [Added] - 2026-12-12 (Eastern Standard Time)
 
 - **Transactional Alias Separation Reviews, Multi-Link `internal_id` Exposure, and Proactive Conflict Alerts**:

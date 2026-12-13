@@ -119,6 +119,373 @@ function isMinorClericalTypo(nameA, nameB) {
     return false;
 }
 
+const MONTH_NAME_MAP = {
+    jan: 1, january: 1,
+    feb: 2, february: 2,
+    mar: 3, march: 3,
+    apr: 4, april: 4,
+    may: 5,
+    jun: 6, june: 6,
+    jul: 7, july: 7,
+    aug: 8, august: 8,
+    sep: 9, sept: 9, september: 9,
+    oct: 10, october: 10,
+    nov: 11, november: 11,
+    dec: 12, december: 12
+};
+
+function buildValidatedUtcDate(year, month, day) {
+    if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
+    if (year < 1800 || year > 2200 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const ts = Date.UTC(year, month - 1, day);
+    const dt = new Date(ts);
+    if (
+        dt.getUTCFullYear() !== year ||
+        dt.getUTCMonth() !== month - 1 ||
+        dt.getUTCDate() !== day
+    ) {
+        return null;
+    }
+    const iso = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    return { iso, year, ts };
+}
+
+/**
+ * Parse result dates across federations (ISO YYYY-MM-DD, ISO timestamps,
+ * IWF "Mon DD, YYYY" / "Month DD, YYYY", "DD Mon YYYY", "MM/DD/YYYY", or Date objects)
+ * into a timezone-safe UTC { iso: 'YYYY-MM-DD', year, ts } object.
+ */
+function parseResultDateToIso(rawDate) {
+    if (rawDate === null || rawDate === undefined) return null;
+
+    if (rawDate instanceof Date) {
+        if (isNaN(rawDate.getTime())) return null;
+        return buildValidatedUtcDate(
+            rawDate.getUTCFullYear(),
+            rawDate.getUTCMonth() + 1,
+            rawDate.getUTCDate()
+        );
+    }
+
+    const s = String(rawDate).trim();
+    if (!s) return null;
+
+    // 1. ISO YYYY-MM-DD (optionally followed by time/timezone) or YYYY/MM/DD
+    let m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/);
+    if (m) {
+        return buildValidatedUtcDate(parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10));
+    }
+
+    // 2. English "Mon DD, YYYY" or "Month DD, YYYY" (e.g. "Dec 06, 2013", "May 10, 2012")
+    m = s.match(/^([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})$/);
+    if (m) {
+        const month = MONTH_NAME_MAP[m[1].toLowerCase()];
+        if (month) {
+            return buildValidatedUtcDate(parseInt(m[3], 10), month, parseInt(m[2], 10));
+        }
+    }
+
+    // 3. "DD Mon YYYY" or "DD Month YYYY" (e.g. "06 Dec 2013")
+    m = s.match(/^(\d{1,2})\s+([A-Za-z]+)\.?,?\s+(\d{4})$/);
+    if (m) {
+        const month = MONTH_NAME_MAP[m[2].toLowerCase()];
+        if (month) {
+            return buildValidatedUtcDate(parseInt(m[3], 10), month, parseInt(m[1], 10));
+        }
+    }
+
+    // 4. US slash format "MM/DD/YYYY"
+    m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (m) {
+        return buildValidatedUtcDate(parseInt(m[3], 10), parseInt(m[1], 10), parseInt(m[2], 10));
+    }
+
+    // 5. Fallback UTC parse
+    const fallbackTs = Date.parse(`${s} UTC`);
+    if (!isNaN(fallbackTs)) {
+        const dt = new Date(fallbackTs);
+        return buildValidatedUtcDate(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+    }
+
+    return null;
+}
+
+function finalizeDateBounds(entry) {
+    let firstSeen = entry.first_seen || null;
+    let lastSeen = entry.last_seen || null;
+    let startYear = Number.isInteger(entry.start_year) ? entry.start_year : null;
+    let endYear = Number.isInteger(entry.end_year) ? entry.end_year : null;
+
+    if (firstSeen && lastSeen && firstSeen > lastSeen) {
+        [firstSeen, lastSeen] = [lastSeen, firstSeen];
+    }
+    if (firstSeen && !startYear) {
+        startYear = parseInt(firstSeen.slice(0, 4), 10);
+    }
+    if (lastSeen && !endYear) {
+        endYear = parseInt(lastSeen.slice(0, 4), 10);
+    }
+    if (startYear !== null && endYear !== null && startYear > endYear) {
+        [startYear, endYear] = [endYear, startYear];
+    }
+
+    return {
+        name: entry.name,
+        source: entry.source,
+        kind: entry.kind,
+        start_year: startYear,
+        end_year: endYear,
+        first_seen: firstSeen,
+        last_seen: lastSeen,
+        meet_count: entry.meet_count || 0
+    };
+}
+
+function summarizeFederationNames(source, results, canonicalName, options = {}) {
+    const cleanCanonical = (canonicalName || '').trim() || null;
+    const canonicalNorm = normalizeName(cleanCanonical);
+    const suppressedFormerNorms = options.suppressedFormerNorms || new Set();
+    const approvedFormerReviews = Array.isArray(options.approvedFormerReviews) ? options.approvedFormerReviews : [];
+
+    const groupMap = new Map();
+    const addResultToGroup = (normKey, displayName, parsedDate) => {
+        if (!groupMap.has(normKey)) {
+            groupMap.set(normKey, {
+                name: displayName,
+                start_year: parsedDate ? parsedDate.year : null,
+                end_year: parsedDate ? parsedDate.year : null,
+                first_seen: parsedDate ? parsedDate.iso : null,
+                last_seen: parsedDate ? parsedDate.iso : null,
+                _minTs: parsedDate ? parsedDate.ts : null,
+                _maxTs: parsedDate ? parsedDate.ts : null,
+                meet_count: 0
+            });
+        }
+        const entry = groupMap.get(normKey);
+        entry.meet_count++;
+        if (parsedDate) {
+            if (entry._minTs === null || parsedDate.ts < entry._minTs) {
+                entry._minTs = parsedDate.ts;
+                entry.first_seen = parsedDate.iso;
+                entry.start_year = parsedDate.year;
+            }
+            if (entry._maxTs === null || parsedDate.ts > entry._maxTs) {
+                entry._maxTs = parsedDate.ts;
+                entry.last_seen = parsedDate.iso;
+                entry.end_year = parsedDate.year;
+            }
+        }
+    };
+
+    for (const r of (Array.isArray(results) ? results : [])) {
+        const rawName = (r?.lifter_name || '').trim();
+        const parsedDate = parseResultDateToIso(r?.date);
+
+        if (!rawName) {
+            if (canonicalNorm && cleanCanonical && !isDataDefectString(cleanCanonical)) {
+                addResultToGroup(canonicalNorm, cleanCanonical, parsedDate);
+            }
+            continue;
+        }
+
+        const norm = normalizeName(rawName);
+        if (canonicalNorm && norm !== canonicalNorm && isMinorClericalTypo(rawName, cleanCanonical)) {
+            // Fold minor clerical typos / punctuation-only variants into canonical stats, never emitting as former name
+            addResultToGroup(canonicalNorm, cleanCanonical, parsedDate);
+            continue;
+        }
+
+        addResultToGroup(norm, norm === canonicalNorm && cleanCanonical ? cleanCanonical : rawName, parsedDate);
+    }
+
+    let canonicalEntry = null;
+    if (cleanCanonical && !isDataDefectString(cleanCanonical)) {
+        const canonicalGroup = groupMap.get(canonicalNorm);
+        if (canonicalGroup) {
+            canonicalEntry = finalizeDateBounds({
+                name: cleanCanonical,
+                source,
+                kind: 'federation_name',
+                start_year: canonicalGroup.start_year,
+                end_year: canonicalGroup.end_year,
+                first_seen: canonicalGroup.first_seen,
+                last_seen: canonicalGroup.last_seen,
+                meet_count: canonicalGroup.meet_count
+            });
+        } else if ((Array.isArray(results) ? results.length : 0) > 0) {
+            canonicalEntry = finalizeDateBounds({
+                name: cleanCanonical,
+                source,
+                kind: 'federation_name',
+                start_year: null,
+                end_year: null,
+                first_seen: null,
+                last_seen: null,
+                meet_count: 0
+            });
+        }
+    }
+
+    const formerEntries = [];
+    const seenFormerNorms = new Set();
+
+    for (const [norm, group] of groupMap.entries()) {
+        if (norm === canonicalNorm) continue;
+        if (isDataDefectString(group.name)) continue;
+        if (cleanCanonical && isMinorClericalTypo(group.name, cleanCanonical)) continue;
+        if (suppressedFormerNorms.has(norm)) continue;
+
+        seenFormerNorms.add(norm);
+        formerEntries.push(finalizeDateBounds({
+            name: group.name,
+            source,
+            kind: 'former',
+            start_year: group.start_year,
+            end_year: group.end_year,
+            first_seen: group.first_seen,
+            last_seen: group.last_seen,
+            meet_count: group.meet_count
+        }));
+    }
+
+    // Preserve approved admin_review_queue name_change_merge entries with display_former_name !== false
+    // even if historical result rows were subsequently normalized to the canonical name.
+    for (const review of approvedFormerReviews) {
+        const candidateNames = [review.former_name, review.primary_name, review.candidate_name]
+            .map(n => (n || '').trim())
+            .filter(Boolean);
+        const formerName = candidateNames.find(n => normalizeName(n) !== canonicalNorm) || null;
+        if (!formerName) continue;
+
+        const norm = normalizeName(formerName);
+        if (seenFormerNorms.has(norm) || suppressedFormerNorms.has(norm)) continue;
+        if (isDataDefectString(formerName)) continue;
+        if (cleanCanonical && isMinorClericalTypo(formerName, cleanCanonical)) continue;
+
+        const parsedStart = Number.isInteger(Number(review.former_start_year)) ? Number(review.former_start_year) : null;
+        const parsedEnd = Number.isInteger(Number(review.former_end_year)) ? Number(review.former_end_year) : null;
+        const parsedCount = Number.isInteger(Number(review.former_meet_count)) ? Number(review.former_meet_count) : 0;
+
+        seenFormerNorms.add(norm);
+        formerEntries.push(finalizeDateBounds({
+            name: formerName,
+            source,
+            kind: 'former',
+            start_year: parsedStart,
+            end_year: parsedEnd,
+            first_seen: null,
+            last_seen: null,
+            meet_count: parsedCount
+        }));
+    }
+
+    return {
+        source,
+        canonicalName: cleanCanonical,
+        canonicalEntry,
+        formerEntries
+    };
+}
+
+/**
+ * Compute per-shard historical_names arrays with explicit `source` ('usaw' | 'iwf' | 'owlcms')
+ * and `kind` ('former' | 'federation_name'), normalized ISO YYYY-MM-DD bounds, and zero
+ * self-referential primary names.
+ */
+function buildHistoricalNamesByShard({
+    usawAthleteName = null,
+    iwfAthleteName = null,
+    owlcmsAthleteName = null,
+    usawResults = [],
+    iwfResults = [],
+    owlcmsResults = [],
+    nameChangeReviews = []
+} = {}) {
+    const cleanUsawName = (usawAthleteName || '').trim() || null;
+    const cleanUsawNorm = normalizeName(cleanUsawName);
+
+    const suppressedUsawFormerNorms = new Set();
+    const approvedUsawFormerReviews = [];
+
+    for (const rev of (Array.isArray(nameChangeReviews) ? nameChangeReviews : [])) {
+        if (!rev || typeof rev !== 'object') continue;
+        const displayFlag = rev.display_former_name;
+        const isSuppressed = displayFlag === false || displayFlag === 'false';
+        if (isSuppressed) {
+            for (const raw of [rev.former_name, rev.primary_name, rev.candidate_name]) {
+                const norm = normalizeName(raw);
+                if (norm && norm !== cleanUsawNorm) {
+                    suppressedUsawFormerNorms.add(norm);
+                }
+            }
+        } else if (rev.category === 'name_change_merge') {
+            approvedUsawFormerReviews.push(rev);
+        }
+    }
+
+    const latestIwfLifterName = (Array.isArray(iwfResults) ? iwfResults : [])
+        .find(r => r?.lifter_name && String(r.lifter_name).trim())?.lifter_name?.trim() || null;
+    const canonicalIwfName = latestIwfLifterName || (iwfAthleteName || '').trim() || null;
+
+    const latestOwlcmsLifterName = (Array.isArray(owlcmsResults) ? owlcmsResults : [])
+        .find(r => r?.lifter_name && String(r.lifter_name).trim())?.lifter_name?.trim() || null;
+    const canonicalOwlcmsName = (owlcmsAthleteName || '').trim() || latestOwlcmsLifterName || null;
+
+    const summaries = {
+        usaw: summarizeFederationNames('usaw', usawResults, cleanUsawName, {
+            suppressedFormerNorms: suppressedUsawFormerNorms,
+            approvedFormerReviews: approvedUsawFormerReviews
+        }),
+        iwf: summarizeFederationNames('iwf', iwfResults, canonicalIwfName),
+        owlcms: summarizeFederationNames('owlcms', owlcmsResults, canonicalOwlcmsName)
+    };
+
+    const fallbackPrimaryName = cleanUsawName || canonicalIwfName || canonicalOwlcmsName || null;
+    const federationOrder = ['usaw', 'iwf', 'owlcms'];
+
+    const buildForSource = (shardSource) => {
+        const primaryName = summaries[shardSource]?.canonicalName || fallbackPrimaryName;
+        const primaryNorm = normalizeName(primaryName);
+        const entries = [];
+
+        // 1. Same-federation former names
+        for (const former of (summaries[shardSource]?.formerEntries || [])) {
+            if (normalizeName(former.name) === primaryNorm) continue;
+            entries.push(former);
+        }
+
+        // 2. Linked federations' canonical names (federation_name) and former names
+        for (const fed of federationOrder) {
+            if (fed === shardSource) continue;
+            const summary = summaries[fed];
+            if (!summary) continue;
+
+            if (summary.canonicalEntry) {
+                const fedNorm = normalizeName(summary.canonicalEntry.name);
+                // Ignore case-only / whitespace-only differences against the shard's primary display name
+                if (fedNorm && fedNorm !== primaryNorm) {
+                    entries.push(summary.canonicalEntry);
+                }
+            }
+
+            for (const former of summary.formerEntries) {
+                if (normalizeName(former.name) === primaryNorm) continue;
+                entries.push(former);
+            }
+        }
+
+        return entries;
+    };
+
+    const usawShardHistorical = buildForSource('usaw');
+    return {
+        usaw: usawShardHistorical,
+        internal: usawShardHistorical,
+        iwf: buildForSource('iwf'),
+        owlcms: buildForSource('owlcms')
+    };
+}
+
 // ── Achievement Aggregator ──────────────────────────────────────────────────
 function aggregateAchievements(rankings) {
     const achievements = {
@@ -869,6 +1236,7 @@ async function generateAthlete(params, externalClient = null) {
                         jsonb_build_object(
                             'id', r.result_id,
                             'result_id', r.result_id,
+                            'lifter_name', ol_r.athlete_name,
                             'meet_id', r.meet_id,
                             'meet_name', m.meet_name,
                             'date', m.start_date,
@@ -934,6 +1302,7 @@ async function generateAthlete(params, externalClient = null) {
                     ) as results
                 FROM owlcms_meet_results r
                 JOIN owlcms_meets m ON r.meet_id = m.meet_id
+                LEFT JOIN owlcms_lifters ol_r ON r.lifter_id = ol_r.lifter_id
                 WHERE r.lifter_id IN (SELECT id FROM all_owlcms_internal_ids)
             ),
             iwf_profiles_agg AS (
@@ -978,6 +1347,29 @@ async function generateAthlete(params, externalClient = null) {
                 FROM usaw_lifters ul_all
                 WHERE ul_all.lifter_id IN (SELECT id FROM all_usaw_internal_ids)
             ),
+            name_change_reviews_agg AS (
+                SELECT jsonb_agg(
+                    jsonb_build_object(
+                        'category', arq.category,
+                        'status', arq.status,
+                        'display_former_name', arq.evidence->'display_former_name',
+                        'primary_name', arq.evidence->>'primary_name',
+                        'candidate_name', arq.evidence->>'candidate_name',
+                        'former_name', arq.evidence->'timeline'->>'former_name',
+                        'former_start_year', arq.evidence->'timeline'->'former_start_year',
+                        'former_end_year', arq.evidence->'timeline'->'former_end_year',
+                        'former_meet_count', arq.evidence->'timeline'->'former_meet_count'
+                    )
+                ) as reviews
+                FROM public.admin_review_queue arq
+                WHERE EXISTS (SELECT 1 FROM all_usaw_internal_ids)
+                  AND arq.category IN ('name_change_merge', 'data_hygiene_typo', 'duplicate_profile')
+                  AND arq.status IN ('APPROVED', 'RESOLVED')
+                  AND (
+                      arq.primary_entity_id IN (SELECT id FROM all_usaw_internal_ids)
+                      OR arq.candidate_entity_id IN (SELECT id FROM all_usaw_internal_ids)
+                  )
+            ),
             id_collector AS (
                 -- Final collection of every ID type for shard generation
                 SELECT jsonb_build_object(
@@ -1013,6 +1405,7 @@ async function generateAthlete(params, externalClient = null) {
                       AND COALESCE(aa.manual_override, false) = true
                 ) as has_manual_usaw_merge,
                 COALESCE(urn.rankings, '[]'::jsonb) as usaw_rankings,
+                COALESCE(ncr.reviews, '[]'::jsonb) as name_change_reviews,
                 idc.ids as shard_ids
             FROM (SELECT 1) dummy
             LEFT JOIN usaw_lifters ul ON ul.lifter_id = (SELECT id FROM all_usaw_internal_ids LIMIT 1)
@@ -1024,6 +1417,7 @@ async function generateAthlete(params, externalClient = null) {
             LEFT JOIN iwf_profiles_agg ipa ON true
             LEFT JOIN usaw_profiles_agg upa ON true
             LEFT JOIN usaw_rankings_agg urn ON true
+            LEFT JOIN name_change_reviews_agg ncr ON true
             LEFT JOIN id_collector idc ON true;
         `;
 
@@ -1151,43 +1545,17 @@ async function generateAthlete(params, externalClient = null) {
         const canonicalIwfName = latestIwfLifterName || row.iwf_athlete_name;
         const athleteName = row.usaw_athlete_name || canonicalIwfName || row.owlcms_athlete_name;
 
-        // Aggregate distinct historical names that diverge from the canonical athleteName
-        const canonicalNorm = normalizeName(athleteName);
-        const nameMap = new Map();
-        for (const r of [...usawRes, ...iwfRes]) {
-            const rawName = (r.lifter_name || '').trim();
-            if (!rawName) continue;
-            const norm = normalizeName(rawName);
-            if (norm === canonicalNorm) continue;
-            if (isDataDefectString(rawName) || isMinorClericalTypo(rawName, athleteName)) continue;
-
-            const d = r.date ? new Date(r.date) : null;
-            const year = (d && !isNaN(d.getTime())) ? d.getFullYear() : null;
-
-            if (!nameMap.has(norm)) {
-                nameMap.set(norm, {
-                    name: rawName,
-                    start_year: year,
-                    end_year: year,
-                    first_seen: r.date || null,
-                    last_seen: r.date || null,
-                    meet_count: 0
-                });
-            }
-            const entry = nameMap.get(norm);
-            entry.meet_count++;
-            if (r.date) {
-                if (!entry.first_seen || r.date < entry.first_seen) {
-                    entry.first_seen = r.date;
-                    entry.start_year = year;
-                }
-                if (!entry.last_seen || r.date > entry.last_seen) {
-                    entry.last_seen = r.date;
-                    entry.end_year = year;
-                }
-            }
-        }
-        const historicalNames = Array.from(nameMap.values());
+        const historicalNamesByShard = buildHistoricalNamesByShard({
+            usawAthleteName: row.usaw_athlete_name,
+            iwfAthleteName: canonicalIwfName,
+            owlcmsAthleteName: row.owlcms_athlete_name,
+            usawResults: usawRes,
+            iwfResults: iwfRes,
+            owlcmsResults: owlcmsRes,
+            nameChangeReviews: row.name_change_reviews || []
+        });
+        const defaultShardType = row.usaw_athlete_name ? 'usaw' : (canonicalIwfName ? 'iwf' : 'owlcms');
+        const historicalNames = historicalNamesByShard[defaultShardType] || [];
 
         const countryCode = row.iwf_country_code || row.owlcms_country_code || 'USA';
         const countryName = row.iwf_country_name || mapCountryCodeToName(countryCode) || (countryCode === 'CAN' ? 'Canada' : 'United States');
@@ -1233,7 +1601,11 @@ async function generateAthlete(params, externalClient = null) {
             const file = path.join(dir, `${idStr}.json.gz`);
             try {
                 if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-                const shardData = { ...data, id: id };
+                const shardData = {
+                    ...data,
+                    id: id,
+                    historical_names: historicalNamesByShard[type] || historicalNames
+                };
                 const compressed = zlib.gzipSync(JSON.stringify(shardData));
                 fs.writeFileSync(file, compressed);
                 try { fs.chmodSync(file, 0o644); } catch {}
@@ -1816,5 +2188,7 @@ module.exports = {
     generateMeet,
     getMeetShardId,
     buildUsawExternalLinks,
-    detectAndStageShardConflicts
+    detectAndStageShardConflicts,
+    parseResultDateToIso,
+    buildHistoricalNamesByShard
 };
