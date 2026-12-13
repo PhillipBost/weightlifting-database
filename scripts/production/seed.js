@@ -21,31 +21,31 @@ async function run() {
         // --- PASS 1: DOMESTIC & LINKED POPULATION ---
         // This covers every athlete in usaw_lifters (including those with IWF links)
         console.log(`\n[PASS 1] Generating shards for USAW Lifters...`);
-        let offset = 0;
+        let lastUsawId = 0;
         let totalUsaw = 0;
 
         while (true) {
             const res = await client.query(
-                `SELECT lifter_id FROM usaw_lifters ORDER BY lifter_id LIMIT $1 OFFSET $2`,
-                [BATCH_SIZE, offset]
+                `SELECT lifter_id FROM usaw_lifters WHERE lifter_id > $1 ORDER BY lifter_id ASC LIMIT $2`,
+                [lastUsawId, BATCH_SIZE]
             );
 
             if (res.rows.length === 0) break;
 
             for (let row of res.rows) {
-                // v4.3 Assembler creates shards for the USAW ID and any linked IWF IDs automatically
-                await generateAthlete({ usaw_id: row.lifter_id }, client);
+                // Pass explicit usaw_lifter_id to prevent numeric membership_number collisions
+                await generateAthlete({ usaw_lifter_id: row.lifter_id }, client);
+                lastUsawId = row.lifter_id;
             }
 
             totalUsaw += res.rows.length;
-            offset += BATCH_SIZE;
-            console.log(`[PASS 1] Progress: ${totalUsaw} USAW athletes processed.`);
+            console.log(`[PASS 1] Progress: ${totalUsaw} USAW athletes processed (last lifter_id: ${lastUsawId}).`);
         }
 
         // --- PASS 2: INTERNATIONAL-ONLY POPULATION ---
         // This covers international athletes with no domestic record.
         console.log(`\n[PASS 2] Generating shards for IWF-Only Lifters (unlinked)...`);
-        offset = 0;
+        let lastIwfId = 0;
         let totalIwf = 0;
 
         while (true) {
@@ -54,26 +54,28 @@ async function run() {
                  FROM iwf_lifters il 
                  LEFT JOIN athlete_aliases aa ON (il.db_lifter_id = aa.iwf_db_lifter_id OR il.db_lifter_id = aa.iwf_db_lifter_id_2)
                  WHERE aa.usaw_lifter_id IS NULL
-                 ORDER BY il.db_lifter_id 
-                 LIMIT $1 OFFSET $2`,
-                [BATCH_SIZE, offset]
+                   AND il.db_lifter_id > $1
+                 ORDER BY il.db_lifter_id ASC
+                 LIMIT $2`,
+                [lastIwfId, BATCH_SIZE]
             );
 
             if (res.rows.length === 0) break;
 
             for (let row of res.rows) {
-                await generateAthlete({ iwf_id: row.db_lifter_id }, client);
+                // Pass explicit iwf_db_lifter_id to prevent numeric iwf_lifter_id collisions
+                await generateAthlete({ iwf_db_lifter_id: row.db_lifter_id }, client);
+                lastIwfId = row.db_lifter_id;
             }
 
             totalIwf += res.rows.length;
-            offset += BATCH_SIZE;
-            console.log(`[PASS 2] Progress: ${totalIwf} IWF-only profiles processed.`);
+            console.log(`[PASS 2] Progress: ${totalIwf} IWF-only profiles processed (last db_lifter_id: ${lastIwfId}).`);
         }
 
         // --- PASS 3: OWLCMS-ONLY POPULATION ---
         // This covers athletes with OWLCMS records who are not aliased to USAW or IWF.
         console.log(`\n[PASS 3] Generating shards for OWLCMS-Only Lifters (unlinked)...`);
-        offset = 0;
+        let lastOwlcmsId = 0;
         let totalOwlcms = 0;
 
         while (true) {
@@ -82,20 +84,21 @@ async function run() {
                  FROM owlcms_lifters ol 
                  LEFT JOIN athlete_aliases aa ON (ol.lifter_id = aa.owlcms_lifter_id OR ol.lifter_id = aa.owlcms_lifter_id_2)
                  WHERE aa.usaw_lifter_id IS NULL AND aa.iwf_db_lifter_id IS NULL AND aa.iwf_db_lifter_id_2 IS NULL
-                 ORDER BY ol.lifter_id 
-                 LIMIT $1 OFFSET $2`,
-                [BATCH_SIZE, offset]
+                   AND ol.lifter_id > $1
+                 ORDER BY ol.lifter_id ASC
+                 LIMIT $2`,
+                [lastOwlcmsId, BATCH_SIZE]
             );
 
             if (res.rows.length === 0) break;
 
             for (let row of res.rows) {
                 await generateAthlete({ owlcms_id: row.lifter_id }, client);
+                lastOwlcmsId = row.lifter_id;
             }
 
             totalOwlcms += res.rows.length;
-            offset += BATCH_SIZE;
-            console.log(`[PASS 3] Progress: ${totalOwlcms} OWLCMS-only profiles processed.`);
+            console.log(`[PASS 3] Progress: ${totalOwlcms} OWLCMS-only profiles processed (last lifter_id: ${lastOwlcmsId}).`);
         }
 
         console.log(`\n[DATA FACTORY] UNIVERSAL BULK RE-SEED COMPLETE.`);

@@ -4,6 +4,11 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Changed] - 2026-12-13 (Eastern Standard Time)
 
+- **Keyset Pagination & Primary-Key Disambiguation in Bulk Shard Re-Seed (`scripts/production/seed.js`, `scripts/production/assembler.js`, `scripts/production/verify-historical-names-shards.js`)**:
+  - Added explicit `iwf_db_lifter_id` support to `generateAthlete()` in `scripts/production/assembler.js` alongside `usaw_lifter_id` so internal primary keys bypass ambiguous `iwf_lifter_id OR db_lifter_id` lookups.
+  - Updated `scripts/production/seed.js` to pass `{ usaw_lifter_id: row.lifter_id }` in Pass 1 and `{ iwf_db_lifter_id: row.db_lifter_id }` in Pass 2 (eliminating numeric `lifter_id`/`membership_number` and `db_lifter_id`/`iwf_lifter_id` collisions that skipped live athletes during bulk re-seeding) and switched all three passes to keyset pagination (`WHERE id > $1 ORDER BY id ASC LIMIT $2`).
+  - Added an opt-in `--repair` mode to `scripts/production/verify-historical-names-shards.js` to directly regenerate failing or corrupt shards and re-verify global invariants without requiring a full re-seed.
+
 - **Verbatim International Weightlifting Federation (IWF) Athlete Name Preservation & Historical Refresh (`scripts/production/iwf-lifter-manager.js`, `scripts/production/iwf-results-importer.js`, `scripts/maintenance/refresh-iwf-verbatim-names.js`, `tests/iwf-verbatim-names.test.js`)**:
   - Updated `normalizeName()` in `scripts/production/iwf-lifter-manager.js` to stop reordering `"LASTNAME Firstname"` tokens or moving suffixes, preserving exact International Weightlifting Federation (IWF) token order and casing verbatim (only collapsing repeated whitespace and stripping parenthesized 3-letter country code artifacts such as `(USA)` without stripping legitimate 3-letter surnames).
   - Added order-independent token-permutation matching (`getTokenSetKey()`) in `findOrCreateLifter()` so verbatim scraped names match legacy reordered `iwf_lifters` rows without creating duplicate profiles during transition, and updated `syncExistingLifterMetadata()` to perform case-sensitive comparisons.

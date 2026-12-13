@@ -12,18 +12,21 @@
  *      - Zero entries emitting the shard's own primary display name
  *
  * Usage:
- *   node scripts/production/verify-historical-names-shards.js [--output-dir=/var/www/athlete-data] [--targets-only]
+ *   node scripts/production/verify-historical-names-shards.js [--output-dir=/var/www/athlete-data] [--targets-only] [--repair]
  */
 
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const minimist = require('minimist');
+const { Client } = require('pg');
+const { generateAthlete } = require('./assembler');
 require('dotenv').config();
 
 const args = minimist(process.argv.slice(2));
 const OUTPUT_DIR = args['output-dir'] || process.env.OUTPUT_DIR || '/var/www/athlete-data';
 const TARGETS_ONLY = Boolean(args['targets-only']);
+const REPAIR = Boolean(args['repair']);
 
 const VALID_SOURCES = new Set(['usaw', 'iwf', 'owlcms']);
 const VALID_KINDS = new Set(['former', 'federation_name']);
@@ -160,8 +163,13 @@ function scanAllShards() {
         self_referential_primary: 0
     };
     const samples = [];
+    const failingShards = new Map();
     const recordSample = (msg) => {
         if (samples.length < 20) samples.push(msg);
+    };
+    const recordFailing = (shardType, file) => {
+        const id = file.replace(/\.json\.gz$/, '');
+        failingShards.set(`${shardType}:${id}`, { shardType, id });
     };
 
     for (const shardType of shardTypes) {
@@ -182,43 +190,53 @@ function scanAllShards() {
                     const primaryNorm = normalizeName(getShardPrimaryName(shardType, data));
                     const entries = Array.isArray(data.historical_names) ? data.historical_names : [];
 
+                    let shardFailed = false;
                     for (const entry of entries) {
                         stats.entries_inspected++;
                         const rel = `${shardType}/${bucket.name}/${file}`;
 
                         if (!VALID_SOURCES.has(entry.source)) {
                             stats.missing_source++;
+                            shardFailed = true;
                             recordSample(`${rel}: invalid source=${JSON.stringify(entry.source)} (${entry.name})`);
                         }
                         if (!VALID_KINDS.has(entry.kind)) {
                             stats.missing_kind++;
+                            shardFailed = true;
                             recordSample(`${rel}: invalid kind=${JSON.stringify(entry.kind)} (${entry.name})`);
                         }
                         if (entry.start_year !== null && entry.start_year !== undefined &&
                             entry.end_year !== null && entry.end_year !== undefined &&
                             entry.start_year > entry.end_year) {
                             stats.inverted_year_spans++;
+                            shardFailed = true;
                             recordSample(`${rel}: start_year(${entry.start_year}) > end_year(${entry.end_year}) (${entry.name})`);
                         }
                         if (entry.first_seen && !ISO_DATE_RE.test(entry.first_seen)) {
                             stats.non_iso_dates++;
+                            shardFailed = true;
                             recordSample(`${rel}: non-ISO first_seen=${entry.first_seen} (${entry.name})`);
                         }
                         if (entry.last_seen && !ISO_DATE_RE.test(entry.last_seen)) {
                             stats.non_iso_dates++;
+                            shardFailed = true;
                             recordSample(`${rel}: non-ISO last_seen=${entry.last_seen} (${entry.name})`);
                         }
                         if (entry.first_seen && entry.last_seen && entry.first_seen > entry.last_seen) {
                             stats.inverted_date_spans++;
+                            shardFailed = true;
                             recordSample(`${rel}: first_seen(${entry.first_seen}) > last_seen(${entry.last_seen}) (${entry.name})`);
                         }
                         if (primaryNorm && normalizeName(entry.name) === primaryNorm) {
                             stats.self_referential_primary++;
+                            shardFailed = true;
                             recordSample(`${rel}: self-referential primary name (${entry.name})`);
                         }
                     }
+                    if (shardFailed) recordFailing(shardType, file);
                 } catch (err) {
                     stats.parse_errors++;
+                    recordFailing(shardType, file);
                     recordSample(`${shardType}/${bucket.name}/${file}: parse error: ${err.message}`);
                 }
             }
@@ -232,7 +250,7 @@ function scanAllShards() {
         samples.forEach(s => console.error(`  - ${s}`));
     }
 
-    return (
+    const failureCount = (
         stats.parse_errors +
         stats.inverted_year_spans +
         stats.inverted_date_spans +
@@ -241,13 +259,58 @@ function scanAllShards() {
         stats.missing_kind +
         stats.self_referential_primary
     );
+
+    return { failureCount, failingShards: Array.from(failingShards.values()) };
 }
 
-function main() {
-    const targetFailures = verifyTargetShards();
-    const globalFailures = TARGETS_ONLY ? 0 : scanAllShards();
-    const totalFailures = targetFailures + globalFailures;
+async function repairShards(failingShards) {
+    if (!failingShards || failingShards.length === 0) return;
+    console.log(`\n=== Repairing ${failingShards.length} Failing Shard(s) ===`);
+    const client = new Client({
+        user: process.env.DB_USER,
+        host: process.env.DB_HOST,
+        database: process.env.DB_NAME,
+        password: process.env.DB_PASSWORD,
+        port: process.env.DB_PORT
+    });
+    await client.connect();
+    let repaired = 0;
+    let errors = 0;
+    try {
+        for (const item of failingShards) {
+            let params;
+            if (item.shardType === 'internal') params = { usaw_lifter_id: item.id };
+            else if (item.shardType === 'usaw') params = { usaw_id: item.id };
+            else if (item.shardType === 'iwf') params = { iwf_id: item.id };
+            else if (item.shardType === 'owlcms') params = { owlcms_id: item.id };
+            else continue;
 
+            const res = await generateAthlete(params, client);
+            if (res && res.success) {
+                repaired++;
+            } else {
+                errors++;
+                console.error(`  [REPAIR FAIL] ${item.shardType}:${item.id} -> ${res?.error || res?.message || 'unknown error'}`);
+            }
+        }
+    } finally {
+        await client.end();
+    }
+    console.log(`Repair complete: ${repaired} rebuilt, ${errors} errors.`);
+}
+
+async function main() {
+    let targetFailures = verifyTargetShards();
+    let globalResult = TARGETS_ONLY ? { failureCount: 0, failingShards: [] } : scanAllShards();
+
+    if (REPAIR && globalResult.failingShards.length > 0) {
+        await repairShards(globalResult.failingShards);
+        console.log('\n=== Re-Verifying After Repair ===');
+        targetFailures = verifyTargetShards();
+        globalResult = scanAllShards();
+    }
+
+    const totalFailures = targetFailures + globalResult.failureCount;
     if (totalFailures > 0) {
         console.error(`\n[VERIFY FAILED] Total failures: ${totalFailures}`);
         process.exit(1);
@@ -256,5 +319,8 @@ function main() {
 }
 
 if (require.main === module) {
-    main();
+    main().catch(err => {
+        console.error('[VERIFY FATAL]', err);
+        process.exit(1);
+    });
 }

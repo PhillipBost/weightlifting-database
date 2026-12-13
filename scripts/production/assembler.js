@@ -1022,7 +1022,7 @@ async function detectAndStageShardConflicts(client, { usawProfiles = [], shardId
  * Finalized logic to solve the 'relation not found' issue.
  */
 async function generateAthlete(params, externalClient = null) {
-    const { usaw_id, usaw_lifter_id, iwf_id, owlcms_id, _skipOrphanReconcile } = typeof params === 'object' ? params : { usaw_id: params };
+    const { usaw_id, usaw_lifter_id, iwf_id, iwf_db_lifter_id, owlcms_id, _skipOrphanReconcile } = typeof params === 'object' ? params : { usaw_id: params };
 
     const client = externalClient || new Client(clientConfig);
     if (!externalClient) await client.connect();
@@ -1053,8 +1053,8 @@ async function generateAthlete(params, externalClient = null) {
             }
         }
 
-        let resolvedIwfId = null;
-        if (iwf_id) {
+        let resolvedIwfId = iwf_db_lifter_id || null;
+        if (iwf_id && !resolvedIwfId) {
             const idStr = iwf_id.toString();
             const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idStr);
             const isNumeric = /^\d+$/.test(idStr);
