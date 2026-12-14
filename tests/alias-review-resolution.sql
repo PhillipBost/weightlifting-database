@@ -324,6 +324,87 @@ BEGIN
        OR (v_res->>'ticket_status') IS NOT NULL THEN
         RAISE EXCEPTION 'Standalone alias_decouple_review did not resolve without a linked ticket';
     END IF;
+
+    -- 14. Multi-link atomic separation + enriched iwf_profiles/owlcms_profiles snapshot + rollback on invalid sibling edge
+    DECLARE
+        v_owl1 BIGINT;
+        v_multi_alias1 UUID;
+        v_multi_alias2 UUID;
+        v_multi_review TEXT;
+    BEGIN
+        INSERT INTO public.owlcms_lifters (athlete_name, gender, birth_year, club_name)
+        VALUES ('Alias Test OWLCMS', 'M', 1998, 'Test Club')
+        RETURNING lifter_id INTO v_owl1;
+
+        INSERT INTO public.athlete_aliases (usaw_lifter_id, owlcms_lifter_id)
+        VALUES (v_usaw2, v_owl1) RETURNING id INTO v_multi_alias1;
+        INSERT INTO public.athlete_aliases (iwf_db_lifter_id, owlcms_lifter_id)
+        VALUES (v_iwf1, v_owl1) RETURNING id INTO v_multi_alias2;
+
+        INSERT INTO public.admin_review_queue (
+            category, title, status, primary_entity_type, primary_entity_id, evidence
+        ) VALUES (
+            'alias_decouple_review',
+            'Multi-link cycle separation',
+            'PENDING',
+            'owlcms_lifters',
+            v_owl1,
+            jsonb_build_object('staged_by', v_admin)
+        ) RETURNING id::text, evidence INTO v_multi_review, v_evidence;
+
+        IF jsonb_array_length(v_evidence->'iwf_profiles') < 1
+           OR jsonb_array_length(v_evidence->'owlcms_profiles') <> 1
+           OR (v_evidence->'owlcms_profiles'->0->>'club_name') <> 'Test Club' THEN
+            RAISE EXCEPTION 'Snapshot did not enrich iwf_profiles and owlcms_profiles';
+        END IF;
+
+        -- Mixed valid + unstaged alias ID must fail atomically with zero partial deletions
+        v_failed := false;
+        BEGIN
+            PERFORM public.resolve_alias_review(
+                v_multi_review,
+                'APPROVE_SEPARATION',
+                NULL,
+                'Should roll back',
+                v_admin,
+                ARRAY[v_multi_alias1, v_unrelated]
+            );
+        EXCEPTION WHEN check_violation THEN
+            v_failed := true;
+        END;
+        IF NOT v_failed
+           OR NOT EXISTS (SELECT 1 FROM public.athlete_aliases WHERE id = v_multi_alias1)
+           OR (SELECT status FROM public.admin_review_queue WHERE id::text = v_multi_review) <> 'PENDING' THEN
+            RAISE EXCEPTION 'Invalid multi-link selection caused partial deletion or status change';
+        END IF;
+
+        -- Atomic multi-link separation removes both edges and deduplicates affected entities
+        v_res := public.resolve_alias_review(
+            v_multi_review,
+            'APPROVE_SEPARATION',
+            NULL,
+            'Sever tangled cycle',
+            v_admin,
+            ARRAY[v_multi_alias1, v_multi_alias2]
+        );
+        IF (v_res->>'success')::boolean IS NOT true
+           OR (v_res->>'removed_count')::INTEGER <> 2
+           OR jsonb_array_length(v_res->'removed_aliases') <> 2
+           OR (v_res->'removed_alias') <> 'null'::jsonb
+           OR EXISTS (SELECT 1 FROM public.athlete_aliases WHERE id IN (v_multi_alias1, v_multi_alias2))
+           OR NOT EXISTS (
+               SELECT 1 FROM public.rejected_athlete_aliases
+               WHERE federation_a = 'owlcms' AND entity_id_a = v_owl1
+                 AND federation_b = 'usaw' AND entity_id_b = v_usaw2
+           )
+           OR NOT EXISTS (
+               SELECT 1 FROM public.rejected_athlete_aliases
+               WHERE federation_a = 'iwf' AND entity_id_a = v_iwf1
+                 AND federation_b = 'owlcms' AND entity_id_b = v_owl1
+           ) THEN
+            RAISE EXCEPTION 'Multi-link separation did not atomically remove both aliases and record rejections';
+        END IF;
+    END;
 END;
 $test$;
 
