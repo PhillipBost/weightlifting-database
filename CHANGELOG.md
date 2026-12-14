@@ -4,6 +4,11 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Changed] - 2026-12-13 (Eastern Standard Time)
 
+- **Multi-Federation Alias Review Snapshotting & Manual Ticket Staging (`migrations/extend_alias_review_multifederation_and_manual_staging.sql`, `tests/alias-review-resolution.sql`, `SCHEMA.md`)**:
+  - Updated `public.snapshot_alias_review()` so `BEFORE INSERT` snapshotting on `public.admin_review_queue` routes `primary_entity_id` and `candidate_entity_id` into USA Weightlifting (USAW), International Weightlifting Federation (IWF), or Open Weightlifting Competition Management System (OWLCMS) seed arrays based on `primary_entity_type` and `candidate_entity_type` (`usaw_lifters`, `iwf_lifters`, `owlcms_lifters`).
+  - Updated `public.resolve_alias_review()` to accept any open linked `public.issue_tickets` / `public.issue_ticket_items` pair regardless of `target_data_source`, `target_entity_type`, or `issue_category`, and to allow resolving standalone manually staged `alias_decouple_review` rows without a linked ticket.
+  - Extended `tests/alias-review-resolution.sql` with International Weightlifting Federation (IWF)-seeded snapshot, non-`combined_same_name_athletes` ticket resolution, and standalone review resolution test cases, and updated `SCHEMA.md`.
+
 - **International Weightlifting Federation (IWF) `--sync-names` Performance, Diagnostics, & `manual_override` Decoupling (`scripts/production/iwf-database-importer.js`, `scripts/maintenance/refresh-iwf-verbatim-names.js`)**:
   - Decoupled verbatim athlete name updates from `manual_override = true` in both `--sync-names` (`scripts/production/iwf-database-importer.js`) and `scripts/maintenance/refresh-iwf-verbatim-names.js` so administrator-locked lift attempts/totals do not block verbatim name updates.
   - Batch-prefetched historical `iwf_meet_results` rows by `db_lifter_id` in chunked queries upfront during `--sync-names` (eliminating hundreds of sequential per-athlete queries per meet), switched name comparisons to case-sensitive equality so casing differences are restored verbatim, and logged full `previouslyResolved` review-queue details (`queue_id`, `status`, conflict source, and athlete identifiers) in both console output and `__IWF_SUMMARY_JSON__`.

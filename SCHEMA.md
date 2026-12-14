@@ -594,37 +594,11 @@ Child rows representing each flagged profile, metadata field, or cross-source co
 
 ### Alias separation review & proactive conflict alerts
 
-The owner-run migration `migrations/add_alias_review_resolution.sql` stages
-`alias_decouple_review` for USA Weightlifting (USAW) combined-athlete reports
-(`issue_category = 'combined_same_name_athletes'`) across
-`external_profile_link`, `athlete_profile`, `athlete_name`, and
-`athlete_metadata`. It snapshots connected `usaw_profiles`, `alias_edges`
-(with `matching_evaluations`), and optional `candidate_alias_id` for both
-`alias_decouple_review` and `usaw_transitive_collision`. A reported profile
-whose identity cannot be uniquely established against `public.usaw_lifters` is
-staged with a null `primary_entity_id`, `identity_unresolved: true`, and no
-selectable edges. Other review categories still require a primary identifier.
+The owner-run migration `migrations/add_alias_review_resolution.sql` (extended by `migrations/extend_alias_review_multifederation_and_manual_staging.sql`) auto-stages `alias_decouple_review` for USA Weightlifting (USAW) combined-athlete reports (`issue_category = 'combined_same_name_athletes'`) across `external_profile_link`, `athlete_profile`, `athlete_name`, and `athlete_metadata`. The `BEFORE INSERT` trigger `snapshot_alias_review` routes `primary_entity_id` and `candidate_entity_id` by entity type (`usaw_lifters`, `iwf_lifters`, `owlcms_lifters`) and snapshots connected `usaw_profiles`, `alias_edges` (with `matching_evaluations`), and optional `candidate_alias_id` for both `alias_decouple_review` and `usaw_transitive_collision`. A reported profile whose identity cannot be uniquely established against `public.usaw_lifters` is staged with a null `primary_entity_id`, `identity_unresolved: true`, and no selectable edges. Other review categories still require a primary identifier.
 
-`public.rejected_athlete_aliases` stores the two sorted, federation-qualified
-endpoints, the review identifier, administrator, reason, and creation time.
-The alias trigger blocks automatic (`manual_override = false`) re-insertion of
-a stored pair (`ERRCODE = '23514'`), while explicit administrator
-`manual_override = true` clears the rejection entry. Only `service_role` can
-directly read the table; ordinary callers cannot modify it.
+`public.rejected_athlete_aliases` stores the two sorted, federation-qualified endpoints, the review identifier, administrator, reason, and creation time. The alias trigger blocks automatic (`manual_override = false`) re-insertion of a stored pair (`ERRCODE = '23514'`), while explicit administrator `manual_override = true` clears the rejection entry. Only `service_role` can directly read the table; ordinary callers cannot modify it.
 
-`public.resolve_alias_review(p_review_id text, p_action text,
-p_selected_alias_id uuid, p_reason text, p_actor_id uuid)` accepts
-`APPROVE_SEPARATION` or `VERIFY_NO_CHANGE` (and legacy lowercase aliases).
-The selected alias is required only for `APPROVE_SEPARATION`. The actor must be
-an administrator; an authenticated caller must match `auth.uid()`, while a
-trusted `service_role` caller supplies `p_actor_id`. Separation validates the
-staged edge under row-level `FOR UPDATE` locks, records the rejected pair,
-calls `public.decouple_athlete_alias`, updates federation-qualified evaluations,
-queues affected athlete shards, and resolves the review and linked issue ticket
-in one transaction. A ticket closes (`resolved` or `verified_no_change`) only
-when all its items have resolved alias reviews; otherwise it remains
-`under_review` for manual completion. Ticket status changes are recorded in
-`public.issue_ticket_events`.
+`public.resolve_alias_review(p_review_id text, p_action text, p_selected_alias_id uuid, p_reason text, p_actor_id uuid)` accepts `APPROVE_SEPARATION` or `VERIFY_NO_CHANGE` (and legacy lowercase aliases). The selected alias is required only for `APPROVE_SEPARATION`. The actor must be an administrator; an authenticated caller must match `auth.uid()`, while a trusted `service_role` caller supplies `p_actor_id`. When `evidence` includes `issue_ticket_id` or `issue_ticket_item_id`, both must match an open ticket and item (any `target_data_source`, `target_entity_type`, or `issue_category`); standalone manually staged reviews without ticket keys also resolve cleanly. Separation validates the staged edge under row-level `FOR UPDATE` locks, records the rejected pair, calls `public.decouple_athlete_alias`, updates federation-qualified evaluations, queues affected athlete shards, and resolves the review and any linked issue ticket in one transaction. A ticket closes (`resolved` or `verified_no_change`) only when all its items have resolved alias reviews; otherwise it remains `under_review` for manual completion. Ticket status changes are recorded in `public.issue_ticket_events`.
 
 Proactive alerts also stage deduplicated `PENDING` rows in
 `public.admin_review_queue` under:

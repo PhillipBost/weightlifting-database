@@ -267,6 +267,63 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'Shared membership_number did not stage a shared_membership_number alert';
     END IF;
+
+    -- 12. Manual IWF alias_decouple_review snapshots connected graph and resolves non-combined_same_name_athletes ticket item
+    INSERT INTO public.issue_tickets (lookup_token_hash, page_data_source, page_entity_type, page_entity_id, page_url)
+    VALUES (gen_random_uuid()::text || gen_random_uuid()::text, 'iwf', 'athlete', v_iwf2::text, '/athlete/iwf-test')
+    RETURNING id INTO v_ticket;
+    INSERT INTO public.issue_ticket_items (
+        ticket_id, target_data_source, target_entity_type, target_entity_id, issue_category
+    ) VALUES (
+        v_ticket, 'iwf', 'athlete_profile', v_iwf2::text, 'other'
+    ) RETURNING id INTO v_item;
+    INSERT INTO public.admin_review_queue (
+        category, title, status, primary_entity_type, primary_entity_id, evidence
+    ) VALUES (
+        'alias_decouple_review',
+        'Manual IWF alias review',
+        'PENDING',
+        'iwf_lifters',
+        v_iwf2,
+        jsonb_build_object(
+            'issue_ticket_id', v_ticket,
+            'issue_ticket_item_id', v_item,
+            'source_type', 'user_report',
+            'staged_by', v_admin
+        )
+    ) RETURNING id::text, evidence INTO v_review, v_evidence;
+    IF jsonb_array_length(v_evidence->'alias_edges') <> 1
+       OR (v_evidence->'alias_edges'->0->>'alias_id') <> v_unrelated::text
+       OR jsonb_array_length(v_evidence->'usaw_profiles') <> 1 THEN
+        RAISE EXCEPTION 'IWF-seeded alias_decouple_review did not snapshot the connected alias graph';
+    END IF;
+    v_res := public.resolve_alias_review(v_review, 'VERIFY_NO_CHANGE', NULL, 'Verified IWF link', v_admin);
+    IF (v_res->>'success')::boolean IS NOT true
+       OR (v_res->>'ticket_status') <> 'verified_no_change'
+       OR (SELECT status FROM public.issue_tickets WHERE id = v_ticket) <> 'verified_no_change' THEN
+        RAISE EXCEPTION 'Manual IWF alias_decouple_review did not resolve linked non-combined_same_name_athletes ticket';
+    END IF;
+
+    -- 13. Standalone manual alias_decouple_review without ticket keys resolves cleanly
+    INSERT INTO public.admin_review_queue (
+        category, title, status, primary_entity_type, primary_entity_id, evidence
+    ) VALUES (
+        'alias_decouple_review',
+        'Standalone IWF alias review',
+        'PENDING',
+        'iwf_lifters',
+        v_iwf1,
+        jsonb_build_object('staged_by', v_admin)
+    ) RETURNING id::text, evidence INTO v_review, v_evidence;
+    IF jsonb_array_length(v_evidence->'alias_edges') <> 1
+       OR (v_evidence->'alias_edges'->0->>'alias_id') <> v_alias2::text THEN
+        RAISE EXCEPTION 'Standalone IWF alias_decouple_review did not snapshot connected edges';
+    END IF;
+    v_res := public.resolve_alias_review(v_review, 'VERIFY_NO_CHANGE', NULL, 'Verified standalone', v_admin);
+    IF (v_res->>'success')::boolean IS NOT true
+       OR (v_res->>'ticket_status') IS NOT NULL THEN
+        RAISE EXCEPTION 'Standalone alias_decouple_review did not resolve without a linked ticket';
+    END IF;
 END;
 $test$;
 
