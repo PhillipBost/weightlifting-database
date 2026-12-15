@@ -857,11 +857,11 @@ async function main() {
                         aliasPayload.owlcms_lifter_id = sourceProfile.id;
                         aliasPayload.iwf_db_lifter_id = bestCandidate.id;
                     } else if (sCode === 'IWF' && tCode === 'IWF') {
-                        aliasPayload.iwf_db_lifter_id = sourceProfile.id;
-                        aliasPayload.iwf_db_lifter_id_2 = bestCandidate.id;
+                        aliasPayload.iwf_db_lifter_id = Math.min(sourceProfile.id, bestCandidate.id);
+                        aliasPayload.iwf_db_lifter_id_2 = Math.max(sourceProfile.id, bestCandidate.id);
                     } else if (sCode === 'OWLCMS' && tCode === 'OWLCMS') {
-                        aliasPayload.owlcms_lifter_id = sourceProfile.id;
-                        aliasPayload.owlcms_lifter_id_2 = bestCandidate.id;
+                        aliasPayload.owlcms_lifter_id = Math.min(sourceProfile.id, bestCandidate.id);
+                        aliasPayload.owlcms_lifter_id_2 = Math.max(sourceProfile.id, bestCandidate.id);
                     }
 
                     const aliasResult = await insertAlias(supabase, aliasPayload);

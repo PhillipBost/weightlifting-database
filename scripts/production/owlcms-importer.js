@@ -887,13 +887,13 @@ async function importOwlcmsJson(data, options = {}) {
             lifterId = newLifter.lifter_id;
             liftersCreated++;
 
-            // Enqueue newly created OWLCMS lifter for evaluation against peer federations
+            // Enqueue newly created OWLCMS lifter for evaluation against peer federations and intra-OWLCMS
             try {
                 await enqueueAthleteEvaluations(
                     supabase,
                     CORE_FEDERATION_UUIDS.OWLCMS,
                     lifterId,
-                    [CORE_FEDERATION_UUIDS.USAW, CORE_FEDERATION_UUIDS.IWF]
+                    [CORE_FEDERATION_UUIDS.USAW, CORE_FEDERATION_UUIDS.IWF, CORE_FEDERATION_UUIDS.OWLCMS]
                 );
             } catch (enqueueErr) {
                 console.warn(`[OWLCMS Importer] Non-fatal evaluation enqueue error: ${enqueueErr.message}`);
