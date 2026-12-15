@@ -23,6 +23,7 @@ const {
     OWLCMS_MANUAL_MAP,
     OWLCMS_BLACKLIST_MAP
 } = require('../../shared/athlete-mappings.js');
+const { normalizeToIocCountryCode } = require('../owlcms-geocoder.js');
 
 const CORE_FEDERATION_UUIDS = {
     USAW: '558e6d2b-e5a9-4503-a9f0-2ea2336d70c9',
@@ -328,24 +329,30 @@ function parseAttempt(val) {
 }
 
 /**
- * Extract normalized 3-letter country code from lifter record.
+ * Extract canonical 3-letter International Olympic Committee (IOC) country code
+ * from lifter record. Never treats arbitrary 3-character club abbreviations
+ * (e.g. "CHM", "UPT", "OUT", "RIS", "F-V", "G-B") as country codes.
  */
 function extractCountryCode(lifter) {
     if (!lifter) return null;
-    if (lifter.country_code && lifter.country_code.trim().length === 3) {
-        return lifter.country_code.trim().toUpperCase();
+    if (lifter.country_code && typeof lifter.country_code === 'string') {
+        const ioc = normalizeToIocCountryCode(lifter.country_code.trim());
+        if (ioc) return ioc;
     }
-    if (lifter.country && lifter.country.trim().length === 3) {
-        return lifter.country.trim().toUpperCase();
+    if (lifter.country && typeof lifter.country === 'string') {
+        const ioc = normalizeToIocCountryCode(lifter.country.trim());
+        if (ioc) return ioc;
     }
     const club = (lifter.club_name || '').trim().toUpperCase();
-    if (club.length === 3) return club;
+    if (!club) return null;
+    const clubIoc = normalizeToIocCountryCode(club);
+    if (clubIoc) return clubIoc;
     const canadianProvinces = [
         'ONTARIO', 'QUÉBEC', 'QUEBEC', 'ALBERTA', 'BRITISH COLUMBIA',
         'SASKATCHEWAN', 'MANITOBA', 'NOVA SCOTIA', 'NEW BRUNSWICK', 'NEWFOUNDLAND', 'PEI'
     ];
     if (canadianProvinces.includes(club)) return 'CAN';
-    if (club === 'USA' || club.includes('USA')) return 'USA';
+    if (club === 'USA' || /\bUSA\b/.test(club)) return 'USA';
     return null;
 }
 

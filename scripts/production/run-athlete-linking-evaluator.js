@@ -476,12 +476,16 @@ async function main() {
     const sourceFedParam = args['source-fed'];
     const targetFedParam = args['target-fed'];
     const targetAthleteId = args['athlete-id'] ? parseInt(args['athlete-id'], 10) : null;
+    const statusParam = args.status
+        ? String(args.status).split(',').map(s => s.trim().toUpperCase()).filter(Boolean)
+        : null;
 
     console.log(`\n============================================================`);
     console.log(`[ATHLETE LINKING EVALUATOR] Starting Symmetrical Worker (${ALGORITHM_VERSION})`);
     console.log(`Mode: ${isDryRun ? 'DRY-RUN (Preview Only)' : 'LIVE (Database Mutation)'}`);
     console.log(`Batch Limit: ${batchLimit}`);
-    if (isReEvaluate) console.log(`Filter: RE-EVALUATE (Including previously isolated/reviewed)`);
+    if (statusParam && statusParam.length > 0) console.log(`Filter Status: ${statusParam.join(', ')}`);
+    else if (isReEvaluate) console.log(`Filter: RE-EVALUATE (Including previously isolated/reviewed)`);
     if (sourceFedParam) console.log(`Filter Source Federation: ${sourceFedParam}`);
     if (targetFedParam) console.log(`Filter Target Federation: ${targetFedParam}`);
     if (targetAthleteId) console.log(`Filter Athlete ID: ${targetAthleteId}`);
@@ -527,7 +531,11 @@ async function main() {
         .order('created_at', { ascending: true })
         .limit(batchLimit);
 
-    if (isReEvaluate) {
+    if (statusParam && statusParam.length > 0) {
+        query = statusParam.length === 1
+            ? query.eq('status', statusParam[0])
+            : query.in('status', statusParam);
+    } else if (isReEvaluate) {
         query = query.in('status', ['PENDING', 'REVIEW_NEEDED', 'VETTED_ISOLATED']);
     } else {
         query = query.eq('status', 'PENDING');
