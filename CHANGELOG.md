@@ -4,6 +4,9 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Added] - 2026-12-15 (Eastern Standard Time)
 
+- **Federation-Attributed `memberships` Array in Compiled Open Weightlifting Competition Management System (OWLCMS) Athlete Shards (`scripts/production/assembler.js`)**:
+  - Added `owlcms_memberships_agg` CTE in `generateAthlete()` across `all_owlcms_internal_ids`, joining `owlcms_lifters.membership_federation_id` (with issuing-federation fallback from `owlcms_meets`) against `public.federation_registry` and `public.federation_localizations` to emit a deduplicated `memberships` array (`federation_id`, `federation_name`, `federation_code`, `membership_number`, `status: null`) without affecting `linked_usaw_id`.
+
 - **Open Weightlifting Competition Management System (OWLCMS) Population Stats & Historical Benchmarks + Dynamic `END_YEAR` (`scripts/production/generate-population-stats.js`, `scripts/production/generate-historical-benchmarks.js`, `scripts/production/assembler.js`)**:
   - Added `owlcms` as a third benchmark source in `generate-population-stats.js` and `generate-historical-benchmarks.js` (joining `owlcms_meet_results` with `owlcms_meets` and aliasing attempt/date columns), guarded `consistencyScore` against empty `totals`, and replaced hardcoded `END_YEAR = 2026` with `new Date().getFullYear()`.
   - Added `owlcms` entries to `population_percentiles` and `historical_stats` in `scripts/production/assembler.js`.

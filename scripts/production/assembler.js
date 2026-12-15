@@ -1401,6 +1401,65 @@ async function generateAthlete(params, externalClient = null) {
                       OR arq.candidate_entity_id IN (SELECT id FROM all_usaw_internal_ids)
                   )
             ),
+            owlcms_memberships_agg AS (
+                SELECT jsonb_agg(
+                    jsonb_build_object(
+                        'federation_id', dedup.federation_id,
+                        'federation_name', dedup.federation_name,
+                        'federation_code', dedup.federation_code,
+                        'membership_number', dedup.membership_number,
+                        'status', NULL
+                    )
+                    ORDER BY dedup.federation_name NULLS LAST, dedup.membership_number
+                ) AS memberships
+                FROM (
+                    SELECT DISTINCT ON (resolved.federation_id, resolved.membership_number)
+                        resolved.federation_id,
+                        f.canonical_name AS federation_name,
+                        COALESCE(
+                            f.short_code,
+                            (
+                                SELECT fl.acronym
+                                FROM public.federation_localizations fl
+                                WHERE fl.federation_id = f.id
+                                  AND fl.acronym IS NOT NULL
+                                  AND fl.valid_until IS NULL
+                                ORDER BY (fl.full_name = f.canonical_name) DESC, fl.valid_from DESC
+                                LIMIT 1
+                            )
+                        ) AS federation_code,
+                        resolved.membership_number
+                    FROM (
+                        SELECT
+                            ol_m.lifter_id,
+                            BTRIM(ol_m.membership_number) AS membership_number,
+                            COALESCE(
+                                ol_m.membership_federation_id,
+                                (
+                                    SELECT
+                                        CASE
+                                            WHEN org_f.level = 'regional_state_wso' THEN m_fb.organizer_federation_id
+                                            WHEN fed_f.level IN ('national', 'regional_state_wso') THEN m_fb.federation_id
+                                            ELSE NULL
+                                        END
+                                    FROM public.owlcms_meet_results r_fb
+                                    JOIN public.owlcms_meets m_fb ON m_fb.meet_id = r_fb.meet_id
+                                    LEFT JOIN public.federation_registry org_f ON org_f.id = m_fb.organizer_federation_id
+                                    LEFT JOIN public.federation_registry fed_f ON fed_f.id = m_fb.federation_id
+                                    WHERE r_fb.lifter_id = ol_m.lifter_id
+                                    ORDER BY r_fb.result_id ASC
+                                    LIMIT 1
+                                )
+                            ) AS federation_id
+                        FROM public.owlcms_lifters ol_m
+                        WHERE ol_m.lifter_id IN (SELECT id FROM all_owlcms_internal_ids)
+                          AND ol_m.membership_number IS NOT NULL
+                          AND BTRIM(ol_m.membership_number) <> ''
+                    ) resolved
+                    LEFT JOIN public.federation_registry f ON f.id = resolved.federation_id
+                    ORDER BY resolved.federation_id, resolved.membership_number, resolved.lifter_id ASC
+                ) dedup
+            ),
             id_collector AS (
                 -- Final collection of every ID type for shard generation
                 SELECT jsonb_build_object(
@@ -1431,6 +1490,7 @@ async function generateAthlete(params, externalClient = null) {
                 COALESCE(ura.results, '[]'::jsonb) as usaw_results,
                 COALESCE(ira.results, '[]'::jsonb) as iwf_results,
                 COALESCE(ora.results, '[]'::jsonb) as owlcms_results,
+                COALESCE(oma.memberships, '[]'::jsonb) as owlcms_memberships,
                 COALESCE(ipa.profiles, '[]'::jsonb) as iwf_profiles,
                 COALESCE(upa.profiles, '[]'::jsonb) as usaw_profiles,
                 EXISTS (
@@ -1449,6 +1509,7 @@ async function generateAthlete(params, externalClient = null) {
             LEFT JOIN usaw_results_agg ura ON true
             LEFT JOIN iwf_results_agg ira ON true
             LEFT JOIN owlcms_results_agg ora ON true
+            LEFT JOIN owlcms_memberships_agg oma ON true
             LEFT JOIN iwf_profiles_agg ipa ON true
             LEFT JOIN usaw_profiles_agg upa ON true
             LEFT JOIN usaw_rankings_agg urn ON true
@@ -1604,6 +1665,7 @@ async function generateAthlete(params, externalClient = null) {
             iwf_lifter_id: row.prime_iwf_official_id,
             db_lifter_id: row.prime_iwf_db_id,
             linked_owlcms_id: row.prime_owlcms_id,
+            memberships: Array.isArray(row.owlcms_memberships) ? row.owlcms_memberships : [],
             usaw_athlete_name: row.usaw_athlete_name,
             iwf_athlete_name: canonicalIwfName,
             owlcms_athlete_name: row.owlcms_athlete_name,
