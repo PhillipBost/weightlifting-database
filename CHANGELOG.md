@@ -17,6 +17,9 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Fixed] - 2026-12-15 (Eastern Standard Time)
 
+- **Prevent International Weightlifting Federation (IWF) `name + country` Fallback From Colliding Across Distinct `iwf_lifter_id`s (`scripts/production/iwf-lifter-manager.js`)**:
+  - Updated `findOrCreateLifter()` in `scripts/production/iwf-lifter-manager.js` so that when an incoming athlete has a non-null `iwf_lifter_id`, Step 2 (`name + country` fallback) excludes existing rows that already carry a different non-null `iwf_lifter_id` and blocks attaching to legacy `iwf_lifter_id IS NULL` rows with a conflicting `birth_year`, ensuring new athletes (e.g., `NGUYEN Thi Van`, IWF ID `10482`, born `1999`) create their own `iwf_lifters` row instead of merging onto a homonym (`9510`, born `1998`).
+
 - **Populate `age_category`, Normalized `weight_class`, and Per-Result `club_name` on `owlcms_results` in Athlete Shards (`scripts/production/assembler.js`, `tests/assembler-owlcms-category.test.js`)**:
   - Added `parseOwlcmsCategory()` to parse composite Open Weightlifting Competition Management System (OWLCMS) `category` strings (space- and underscore-separated Senior/Junior/Youth/U-age/Masters/Quebec school codes, `>` / `+` super-heavyweights, and `999` sentinels) into canonical `age_category` and `weight_class` (`"77kg"`, `"110+kg"`, or `null`) while preserving raw `category`.
   - Added per-result `club_name` (`COALESCE(NULLIF(BTRIM(r.raw_payload->>'club'), ''), ol_r.club_name)`) to `owlcms_results_agg` in `scripts/production/assembler.js`, with Jest unit tests in `tests/assembler-owlcms-category.test.js`.

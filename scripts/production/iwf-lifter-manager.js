@@ -429,12 +429,23 @@ async function findOrCreateLifter(name, country, birthYear, gender, iWFLifterId,
 
         let existingLifter = null;
 
-        if (liftersInCountry && liftersInCountry.length > 0) {
+        // Guard: when the incoming athlete carries a known official iwf_lifter_id,
+        // NEVER fall back onto an existing row that already has a DIFFERENT non-null
+        // iwf_lifter_id (e.g., incoming 10482 born 1999 must not merge onto 9510 born 1998).
+        // Only legacy rows with iwf_lifter_id == null are eligible for fallback backfill.
+        const eligibleCountryLifters = (liftersInCountry || []).filter(lifter => {
+            if (iWFLifterId && lifter.iwf_lifter_id !== null && lifter.iwf_lifter_id !== undefined) {
+                return Number(lifter.iwf_lifter_id) === Number(iWFLifterId);
+            }
+            return true;
+        });
+
+        if (eligibleCountryLifters.length > 0) {
             // First priority: match by exact name (or exact token permutation) + country + birth_year
             if (birthYear) {
-                existingLifter = liftersInCountry.find(
+                existingLifter = eligibleCountryLifters.find(
                     lifter => getMatchKey(lifter.athlete_name) === matchKey && lifter.birth_year === birthYear
-                ) || liftersInCountry.find(
+                ) || eligibleCountryLifters.find(
                     lifter => getTokenSetKey(lifter.athlete_name) === tokenSetKey && lifter.birth_year === birthYear
                 );
 
@@ -445,12 +456,20 @@ async function findOrCreateLifter(name, country, birthYear, gender, iWFLifterId,
 
             // Fallback: match by exact name (or exact token permutation) + country only (if no birth_year match found)
             if (!existingLifter) {
-                let nameMatches = liftersInCountry.filter(
+                let nameMatches = eligibleCountryLifters.filter(
                     lifter => getMatchKey(lifter.athlete_name) === matchKey
                 );
                 if (nameMatches.length === 0 && tokenSetKey) {
-                    nameMatches = liftersInCountry.filter(
+                    nameMatches = eligibleCountryLifters.filter(
                         lifter => getTokenSetKey(lifter.athlete_name) === tokenSetKey
+                    );
+                }
+
+                // When incoming athlete has a known iwf_lifter_id and birthYear, never attach to
+                // a legacy row with a conflicting birth_year.
+                if (iWFLifterId && birthYear) {
+                    nameMatches = nameMatches.filter(
+                        lifter => !lifter.birth_year || lifter.birth_year === birthYear
                     );
                 }
 
@@ -480,7 +499,7 @@ async function findOrCreateLifter(name, country, birthYear, gender, iWFLifterId,
             // Third priority: token-subset match within same country + birth_year (+ gender if known)
             // Handles name expansions/contractions (e.g. added middle names) when IWF ID is absent
             if (!existingLifter && birthYear) {
-                const tokenMatches = liftersInCountry.filter(lifter => {
+                const tokenMatches = eligibleCountryLifters.filter(lifter => {
                     if (lifter.birth_year !== birthYear) return false;
                     if (gender && lifter.gender && lifter.gender !== gender) return false;
                     return isTokenSubsetMatch(normalizedName, lifter.athlete_name);
