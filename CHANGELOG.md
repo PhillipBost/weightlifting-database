@@ -2,6 +2,12 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Added] - 2026-12-15 (Eastern Standard Time)
+
+- **Open Weightlifting Competition Management System (OWLCMS) Population Stats & Historical Benchmarks + Dynamic `END_YEAR` (`scripts/production/generate-population-stats.js`, `scripts/production/generate-historical-benchmarks.js`, `scripts/production/assembler.js`)**:
+  - Added `owlcms` as a third benchmark source in `generate-population-stats.js` and `generate-historical-benchmarks.js` (joining `owlcms_meet_results` with `owlcms_meets` and aliasing attempt/date columns), guarded `consistencyScore` against empty `totals`, and replaced hardcoded `END_YEAR = 2026` with `new Date().getFullYear()`.
+  - Added `owlcms` entries to `population_percentiles` and `historical_stats` in `scripts/production/assembler.js`.
+
 ## [Fixed] - 2026-12-15 (Eastern Standard Time)
 
 - **Preserve Alternate Names in `historical_names` for Intra-Open Weightlifting Competition Management System (OWLCMS) Linked Profiles (`scripts/production/assembler.js`, `tests/assembler-historical-names.test.js`)**:

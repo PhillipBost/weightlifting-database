@@ -61,9 +61,11 @@ function calculateLifterMetrics(results) {
         metrics.snatchSuccessRate = snAtt > 0 ? (snSucc / snAtt) * 100 : null;
         metrics.cleanJerkSuccessRate = cjAtt > 0 ? (cjSucc / cjAtt) * 100 : null;
 
-        const mean = totals.reduce((a, b) => a + b, 0) / totals.length;
-        const variance = totals.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / totals.length;
-        metrics.consistencyScore = Math.max(0, 100 - (Math.sqrt(variance) / mean) * 100);
+        if (totals.length > 0) {
+            const mean = totals.reduce((a, b) => a + b, 0) / totals.length;
+            const variance = totals.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / totals.length;
+            metrics.consistencyScore = Math.max(0, 100 - (Math.sqrt(variance) / mean) * 100);
+        }
     }
     if (clutchSit > 0) metrics.clutchPerformance = (clutchSucc / clutchSit) * 100;
     if (sbbSit > 0) metrics.snatchBounceBackRate = (sbbSucc / sbbSit) * 100;
@@ -124,8 +126,41 @@ async function run() {
         console.log('[POPULATION STATS] Building inclusive benchmarks (Everyone included)...');
 
         const sources = [
-            { name: 'usaw', table: 'usaw_meet_results', idCol: 'lifter_id' },
-            { name: 'iwf', table: 'iwf_meet_results', idCol: 'db_lifter_id' }
+            {
+                name: 'usaw',
+                idCol: 'lifter_id',
+                query: 'SELECT * FROM usaw_meet_results ORDER BY date DESC'
+            },
+            {
+                name: 'iwf',
+                idCol: 'db_lifter_id',
+                query: 'SELECT * FROM iwf_meet_results ORDER BY date DESC'
+            },
+            {
+                name: 'owlcms',
+                idCol: 'lifter_id',
+                query: `
+                    SELECT
+                        r.lifter_id,
+                        m.start_date AS date,
+                        r.gender,
+                        r.birth_year,
+                        r.snatch_1 AS snatch_lift_1,
+                        r.snatch_2 AS snatch_lift_2,
+                        r.snatch_3 AS snatch_lift_3,
+                        r.cj_1 AS cj_lift_1,
+                        r.cj_2 AS cj_lift_2,
+                        r.cj_3 AS cj_lift_3,
+                        r.total,
+                        r.qpoints,
+                        r.q_youth,
+                        r.q_masters
+                    FROM owlcms_meet_results r
+                    JOIN owlcms_meets m ON r.meet_id = m.meet_id
+                    WHERE m.start_date IS NOT NULL
+                    ORDER BY m.start_date DESC
+                `
+            }
         ];
 
         const buckets = {};
@@ -133,7 +168,7 @@ async function run() {
 
         for (const source of sources) {
             console.log(`[POPULATION STATS] Processing ${source.name}...`);
-            const res = await client.query(`SELECT * FROM ${source.table} ORDER BY date DESC`);
+            const res = await client.query(source.query);
             const athletes = {};
 
             res.rows.forEach(r => {

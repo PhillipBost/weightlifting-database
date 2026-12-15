@@ -13,7 +13,7 @@ const clientConfig = {
 
 const OUTPUT_DIR = process.env.OUTPUT_DIR || '/var/www/athlete-data';
 const START_YEAR = 1990;
-const END_YEAR = 2026;
+const END_YEAR = new Date().getFullYear();
 
 const parseAttempt = (s) => {
     if (s === null || s === undefined || s === '' || s === '0' || s === '---') return null;
@@ -100,20 +100,50 @@ function getBucketLabel(key) {
 async function run() {
     const client = new Client(clientConfig);
     await client.connect();
-    console.log('[HISTORICAL BENCHMARKS] Generating inclusive age-group maps with FULL METRICS (1990-2026)...');
+    console.log(`[HISTORICAL BENCHMARKS] Generating inclusive age-group maps with FULL METRICS (${START_YEAR}-${END_YEAR})...`);
 
     const sources = [
-        { name: 'usaw', table: 'usaw_meet_results' },
-        { name: 'iwf', table: 'iwf_meet_results' }
+        {
+            name: 'usaw',
+            query: 'SELECT *, (CASE WHEN birth_year > 0 THEN birth_year ELSE NULL END) as b_year FROM usaw_meet_results ORDER BY date ASC'
+        },
+        {
+            name: 'iwf',
+            query: 'SELECT *, (CASE WHEN birth_year > 0 THEN birth_year ELSE NULL END) as b_year FROM iwf_meet_results ORDER BY date ASC'
+        },
+        {
+            name: 'owlcms',
+            query: `
+                SELECT
+                    r.lifter_id,
+                    m.start_date AS date,
+                    r.gender,
+                    r.birth_year,
+                    (CASE WHEN r.birth_year > 0 THEN r.birth_year ELSE NULL END) AS b_year,
+                    r.snatch_1 AS snatch_lift_1,
+                    r.snatch_2 AS snatch_lift_2,
+                    r.snatch_3 AS snatch_lift_3,
+                    r.cj_1 AS cj_lift_1,
+                    r.cj_2 AS cj_lift_2,
+                    r.cj_3 AS cj_lift_3,
+                    r.total,
+                    r.qpoints,
+                    r.q_youth,
+                    r.q_masters
+                FROM owlcms_meet_results r
+                JOIN owlcms_meets m ON r.meet_id = m.meet_id
+                WHERE m.start_date IS NOT NULL
+                ORDER BY m.start_date ASC
+            `
+        }
     ];
 
     const historicalMaps = {};
-    const athleteStates = { usaw: {}, iwf: {} };
+    const athleteStates = { usaw: {}, iwf: {}, owlcms: {} };
 
     for (const source of sources) {
         console.log(`[HISTORICAL BENCHMARKS] Processing ${source.name.toUpperCase()}...`);
-        const query = `SELECT *, (CASE WHEN birth_year > 0 THEN birth_year ELSE NULL END) as b_year FROM ${source.table} ORDER BY date ASC`;
-        const res = await client.query(query);
+        const res = await client.query(source.query);
 
         let currentYear = START_YEAR;
         

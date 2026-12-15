@@ -1621,11 +1621,13 @@ async function generateAthlete(params, externalClient = null) {
             achievements: aggregateAchievements(row.usaw_rankings),
             population_percentiles: {
                 usaw: getAthletePercentiles(row.usaw_results, gender, 'usaw', birthYear),
-                iwf: getAthletePercentiles(row.iwf_results, gender, 'iwf', birthYear)
+                iwf: getAthletePercentiles(row.iwf_results, gender, 'iwf', birthYear),
+                owlcms: getAthletePercentiles(row.owlcms_results, gender, 'owlcms', birthYear)
             },
             historical_stats: {
                 usaw: getYearlySnapshots(row.usaw_results, gender, 'usaw', birthYear),
-                iwf: getYearlySnapshots(row.iwf_results, gender, 'iwf', birthYear)
+                iwf: getYearlySnapshots(row.iwf_results, gender, 'iwf', birthYear),
+                owlcms: getYearlySnapshots(row.owlcms_results, gender, 'owlcms', birthYear)
             }
         };
 
