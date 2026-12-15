@@ -295,6 +295,117 @@ function classifyCandidates(candidates) {
 }
 
 /**
+ * Normalize an athlete name for deduplication comparison:
+ * strips diacritics, lowercases, and collapses punctuation/whitespace.
+ */
+function normalizeAthleteNameForMatch(name) {
+    return String(name || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+}
+
+/**
+ * Determine whether two athlete names are compatible for same-membership reuse.
+ * Allows diacritic/hyphen/minor-spelling variants (e.g. "Maxime Lévesque" vs
+ * "Maxime Levesque", "Thomas Pilotte" vs "Thomas Pilote") while rejecting
+ * distinct individuals sharing a recycled or mistyped membership number.
+ */
+function isCompatibleAthleteName(nameA, nameB) {
+    const a = normalizeAthleteNameForMatch(nameA);
+    const b = normalizeAthleteNameForMatch(nameB);
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const tokensA = new Set(a.split(' ').filter(Boolean));
+    const tokensB = new Set(b.split(' ').filter(Boolean));
+    if (tokensA.size === 0 || tokensB.size === 0) return false;
+    let shared = 0;
+    for (const t of tokensA) {
+        if (tokensB.has(t)) shared++;
+    }
+    return (shared / Math.max(tokensA.size, tokensB.size)) >= 0.5;
+}
+
+/**
+ * Strictly resolve a canonical 3-letter International Olympic Committee (IOC)
+ * country code from an OWLCMS athlete record.
+ * Splits comma-separated federationCodes (e.g. "AUS,QLD" -> "AUS") and never
+ * falls back to raw non-IOC strings such as "QC", "QCM", or "IWF,PanAm,WCH,FHQ".
+ */
+function resolveOwlcmsCountryCode(ath, teamMap) {
+    if (ath.federationCodes && typeof ath.federationCodes === 'string') {
+        const tokens = ath.federationCodes.split(',').map(t => t.trim()).filter(Boolean);
+        for (const tok of tokens) {
+            const ioc = normalizeToIocCountryCode(tok);
+            if (ioc) return ioc;
+        }
+    }
+    if (ath.country && typeof ath.country === 'string') {
+        const ioc = normalizeToIocCountryCode(ath.country.trim());
+        if (ioc) return ioc;
+    }
+    if (ath.team !== undefined && teamMap && (teamMap.has(ath.team) || teamMap.has(String(ath.team)))) {
+        const teamName = teamMap.get(ath.team) || teamMap.get(String(ath.team));
+        const ioc = normalizeToIocCountryCode(teamName);
+        if (ioc) return ioc;
+    }
+    if (ath.club && typeof ath.club === 'string') {
+        const ioc = normalizeToIocCountryCode(ath.club);
+        if (ioc) return ioc;
+    }
+    return null;
+}
+
+/**
+ * Resolve the federation that issues athlete membership numbers for a meet.
+ * Regional/provincial/state governing bodies (level = 'regional_state_wso')
+ * on organizer_federation_id take precedence over national federation_id so
+ * provincial membership IDs (e.g. Quebec FHQ #5175) are never conflated with
+ * national or other-province IDs.
+ */
+async function resolveIssuingFederationId(supabase, { federationId, federationMeta, organizerFederationId, organizerCandidate }) {
+    const orgCandidate = (organizerCandidate && organizerCandidate.adopted_id && Array.isArray(organizerCandidate.candidates))
+        ? organizerCandidate.candidates.find(c => c.id === organizerCandidate.adopted_id)
+        : null;
+
+    if (organizerFederationId) {
+        if (orgCandidate && orgCandidate.level === 'regional_state_wso') {
+            return organizerFederationId;
+        }
+        if (supabase) {
+            const { data: orgFed } = await supabase
+                .from('federation_registry')
+                .select('id, level')
+                .eq('id', organizerFederationId)
+                .maybeSingle();
+            if (orgFed && orgFed.level === 'regional_state_wso') {
+                return orgFed.id;
+            }
+        }
+    }
+
+    if (federationId) {
+        if (federationMeta && (federationMeta.level === 'national' || federationMeta.level === 'regional_state_wso')) {
+            return federationId;
+        }
+        if (supabase) {
+            const { data: fed } = await supabase
+                .from('federation_registry')
+                .select('id, level')
+                .eq('id', federationId)
+                .maybeSingle();
+            if (fed && (fed.level === 'national' || fed.level === 'regional_state_wso')) {
+                return fed.id;
+            }
+        }
+    }
+
+    return null;
+}
+
+/**
  * Validate that payload is an OWLCMS Version 2 export
  */
 function validateOwlcmsV2Payload(data) {
@@ -634,6 +745,21 @@ async function importOwlcmsJson(data, options = {}) {
     const countryCodesByAthleteKey = new Map();
     let liftersCreated = 0;
     let liftersReused = 0;
+
+    // Resolve the federation that issues membership numbers for this meet
+    const effectiveOrganizerFedId = (uploaderSelections && uploaderSelections.organizer_id)
+        ? uploaderSelections.organizer_id
+        : organizerCandidate.adopted_id;
+    const effectiveFedId = (uploaderSelections && uploaderSelections.country_id)
+        ? uploaderSelections.country_id
+        : federationId;
+    const membershipFederationId = await resolveIssuingFederationId(supabase, {
+        federationId: effectiveFedId,
+        federationMeta,
+        organizerFederationId: effectiveOrganizerFedId,
+        organizerCandidate
+    });
+    let supportsMembershipFedColumn = true;
     
     // Ingest each athlete profile into owlcms_lifters
     for (let i = 0; i < athletes.length; i++) {
@@ -658,55 +784,68 @@ async function importOwlcmsJson(data, options = {}) {
             clubName = teamMap.get(ath.team);
         }
         
-        // Country / delegation code resolution (canonical IOC/ISO-3)
-        let countryCode = null;
-        if (ath.federationCodes) {
-            countryCode = normalizeToIocCountryCode(ath.federationCodes.trim()) || ath.federationCodes.trim();
-        }
-        if (!countryCode && ath.country) {
-            countryCode = normalizeToIocCountryCode(ath.country.trim()) || ath.country.trim();
-        }
-        // Fallback: check if team or club represents an international delegation (e.g. "ECU", "VEN", "USA")
-        if (!countryCode && ath.team !== undefined && teamMap.has(ath.team)) {
-            const teamName = teamMap.get(ath.team);
-            const iocMatch = normalizeToIocCountryCode(teamName);
-            if (iocMatch) {
-                countryCode = iocMatch;
-            }
-        }
-        if (!countryCode && ath.club) {
-            const iocMatch = normalizeToIocCountryCode(ath.club);
-            if (iocMatch) {
-                countryCode = iocMatch;
-            }
-        }
+        // Strictly resolve canonical IOC 3-letter country code (no raw non-IOC fallback)
+        const countryCode = resolveOwlcmsCountryCode(ath, teamMap);
         
         // Membership number
         const membership = (ath.membership || ath.membershipNumber || '').toString().trim() || null;
         
         // Athlete matching key:
-        // If membership is present, check existing lifters with (membership_number + athlete_name)
-        // Otherwise, insert new lifter to prevent homonym collision
-        let existingLifterId = null;
+        // Require (membership_federation_id + membership_number + gender + birth_year)
+        // AND compatible normalized athlete name to reuse an existing lifter without
+        // collapsing distinct athletes who share recycled/mistyped membership numbers.
+        let matchedLifterRow = null;
         
-        if (membership) {
-            const { data: matchedLifter, error: matchError } = await supabase
-                .from('owlcms_lifters')
-                .select('lifter_id')
-                .eq('membership_number', membership)
-                .eq('athlete_name', athleteName)
-                .limit(1)
-                .maybeSingle();
-                
-            if (!matchError && matchedLifter) {
-                existingLifterId = matchedLifter.lifter_id;
+        if (membership && membershipFederationId && gender && birthYear) {
+            let candidates = null;
+            let matchError = null;
+
+            if (supportsMembershipFedColumn) {
+                const res = await supabase
+                    .from('owlcms_lifters')
+                    .select('lifter_id, athlete_name, exact_birth_date, country_code')
+                    .eq('membership_federation_id', membershipFederationId)
+                    .eq('membership_number', membership)
+                    .eq('gender', gender)
+                    .eq('birth_year', birthYear);
+                candidates = res.data;
+                matchError = res.error;
+                if (matchError && (matchError.code === '42703' || matchError.code === 'PGRST204' || String(matchError.message || '').includes('membership_federation_id'))) {
+                    supportsMembershipFedColumn = false;
+                    matchError = null;
+                    candidates = null;
+                }
+            }
+
+            if (!matchError && Array.isArray(candidates) && candidates.length > 0) {
+                const targetNorm = normalizeAthleteNameForMatch(athleteName);
+                matchedLifterRow =
+                    candidates.find(c => normalizeAthleteNameForMatch(c.athlete_name) === targetNorm) ||
+                    candidates.find(c => isCompatibleAthleteName(c.athlete_name, athleteName)) ||
+                    null;
             }
         }
         
         let lifterId;
-        if (existingLifterId) {
-            lifterId = existingLifterId;
+        if (matchedLifterRow) {
+            lifterId = matchedLifterRow.lifter_id;
             liftersReused++;
+
+            // Non-destructively enrich missing exact_birth_date (prefer non-Jan-1) or country_code
+            const enrichUpdates = {};
+            const existingDob = matchedLifterRow.exact_birth_date;
+            if (exactBirthDate && !exactBirthDate.endsWith('-01-01') && (!existingDob || String(existingDob).endsWith('-01-01'))) {
+                enrichUpdates.exact_birth_date = exactBirthDate;
+            }
+            if (countryCode && !matchedLifterRow.country_code) {
+                enrichUpdates.country_code = countryCode;
+            }
+            if (Object.keys(enrichUpdates).length > 0) {
+                await supabase
+                    .from('owlcms_lifters')
+                    .update(enrichUpdates)
+                    .eq('lifter_id', lifterId);
+            }
         } else {
             const lifterRow = {
                 athlete_name: athleteName,
@@ -720,12 +859,27 @@ async function importOwlcmsJson(data, options = {}) {
                 membership_number: membership,
                 raw_payload: ath
             };
+            if (supportsMembershipFedColumn && membership && membershipFederationId) {
+                lifterRow.membership_federation_id = membershipFederationId;
+            }
             
-            const { data: newLifter, error: lifterInsertError } = await supabase
+            let { data: newLifter, error: lifterInsertError } = await supabase
                 .from('owlcms_lifters')
                 .insert(lifterRow)
                 .select('lifter_id')
                 .single();
+
+            if (lifterInsertError && lifterRow.membership_federation_id && (lifterInsertError.code === '42703' || lifterInsertError.code === 'PGRST204' || String(lifterInsertError.message || '').includes('membership_federation_id'))) {
+                supportsMembershipFedColumn = false;
+                delete lifterRow.membership_federation_id;
+                const retry = await supabase
+                    .from('owlcms_lifters')
+                    .insert(lifterRow)
+                    .select('lifter_id')
+                    .single();
+                newLifter = retry.data;
+                lifterInsertError = retry.error;
+            }
                 
             if (lifterInsertError) {
                 throw new Error(`Failed to insert lifter "${athleteName}": ${lifterInsertError.message}`);
@@ -935,5 +1089,10 @@ module.exports = {
     extractRecordEvidence,
     inferCompetitionScope,
     summarizeCandidates,
-    classifyCandidates
+    classifyCandidates,
+    // Lifter deduplication & strict IOC country resolution (2026-12-14)
+    normalizeAthleteNameForMatch,
+    isCompatibleAthleteName,
+    resolveOwlcmsCountryCode,
+    resolveIssuingFederationId
 };

@@ -2,6 +2,13 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2026-12-14 (Eastern Standard Time)
+
+- **Open Weightlifting Competition Management System (OWLCMS) Federation-Scoped Membership Deduplication & Strict International Olympic Committee (IOC) Country Resolution (`scripts/production/owlcms-importer.js`, `migrations/add_owlcms_membership_federation_and_country_cleanup.sql`, `migrations/consolidate_duplicate_owlcms_lifters_by_federation_membership.sql`, `migrations/verify_owlcms_dedup_and_country_cleanup.sql`)**:
+  - Updated `scripts/production/owlcms-importer.js` (and paired frontend upload/quarantine routes in `weightlifting-frontend/lib/owlcms/lifterResolver.ts`, `app/api/owlcms/upload/route.ts`, and `app/api/owlcms/pending/action/route.ts`) to resolve the issuing federation (`organizer_federation_id` when `level = 'regional_state_wso'`, else `federation_id` when `level IN ('national', 'regional_state_wso')`) and reuse existing `public.owlcms_lifters` rows when `(membership_federation_id, membership_number, gender, birth_year)` matches and diacritic/punctuation-normalized names are compatible (token overlap >= 0.5), with non-destructive enrichment of missing `exact_birth_date` and `country_code`.
+  - Replaced raw fallback `federationCodes` → `country_code` assignment with strict International Olympic Committee (IOC) 3-letter token resolution (`resolveOwlcmsCountryCode`), splitting comma-separated values (e.g., `"AUS,QLD"` -> `"AUS"`) and dropping non-IOC provincial/record codes (`"QC"`, `"QCM"`, `"IWF,PanAm,CWF,WCH,FHQ"`).
+  - Added owner-run Structured Query Language (SQL) migrations to add and backfill `owlcms_lifters.membership_federation_id`, clean polluted `country_code` rows, and transactionally consolidate existing safe duplicate `owlcms_lifters` clusters while re-pointing and deduplicating `public.owlcms_meet_results` and `public.athlete_aliases`.
+
 ## [Changed] - 2026-12-13 (Eastern Standard Time)
 
 - **Atomic Multi-Link `public.resolve_alias_review` & Multi-Federation Snapshot Profile Enrichment (`migrations/add_multi_link_resolve_alias_review_and_snapshot_profiles.sql`, `tests/alias-review-resolution.sql`, `SCHEMA.md`)**:
