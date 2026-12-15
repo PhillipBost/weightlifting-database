@@ -100,6 +100,62 @@ async function insertAlias(client, payload) {
     return { inserted: Array.isArray(data) && data.length === 1, alreadyExists: false, error: null };
 }
 
+/**
+ * Verify that an intra-OWLCMS multi-candidate tie (2+ qualifying >=80% targets)
+ * represents multiple meet-level duplicate profiles of the same person rather
+ * than distinct homonyms:
+ *   1. At most one distinct real exact_birth_date (ignoring '-01-01' placeholders).
+ *   2. Zero shared meet_id values across the profiles in the group.
+ */
+async function checkIntraOwlcmsMultiMatchSafety(client, sourceId, candidateIds) {
+    const allIds = Array.from(new Set([Number(sourceId), ...candidateIds.map(Number)].filter(n => !isNaN(n))));
+    if (allIds.length < 2) return { safe: true, reason: null };
+
+    const { data: lifters, error: lErr } = await client
+        .from('owlcms_lifters')
+        .select('lifter_id, exact_birth_date')
+        .in('lifter_id', allIds);
+    if (lErr) {
+        return { safe: false, reason: `Safety check query error (owlcms_lifters): ${lErr.message}` };
+    }
+
+    const realDobs = new Set(
+        (lifters || [])
+            .map(l => (l.exact_birth_date ? String(l.exact_birth_date).slice(0, 10) : null))
+            .filter(d => d && !d.endsWith('-01-01'))
+    );
+    if (realDobs.size > 1) {
+        return {
+            safe: false,
+            reason: `Conflicting exact birth dates across candidates (${Array.from(realDobs).sort().join(' vs ')})`
+        };
+    }
+
+    const { data: resRows, error: rErr } = await client
+        .from('owlcms_meet_results')
+        .select('lifter_id, meet_id')
+        .in('lifter_id', allIds);
+    if (rErr) {
+        return { safe: false, reason: `Safety check query error (owlcms_meet_results): ${rErr.message}` };
+    }
+
+    const liftersByMeet = new Map();
+    for (const r of (resRows || [])) {
+        if (!liftersByMeet.has(r.meet_id)) liftersByMeet.set(r.meet_id, new Set());
+        liftersByMeet.get(r.meet_id).add(Number(r.lifter_id));
+    }
+    for (const [meetId, lSet] of liftersByMeet.entries()) {
+        if (lSet.size > 1) {
+            return {
+                safe: false,
+                reason: `Multiple candidates competed in the same OWLCMS meet #${meetId} (possible homonyms)`
+            };
+        }
+    }
+
+    return { safe: true, reason: null };
+}
+
 async function updateEvaluationIfUnchanged(client, task, updates) {
     const { data, error } = await client.from('athlete_linking_evaluations')
         .update(updates)
@@ -808,11 +864,30 @@ async function main() {
 
         const autoLinkCandidates = qualifyingList.filter(x => x.result.status === 'MATCHED');
 
-        if (autoLinkCandidates.length === 1) {
+        // For intra-OWLCMS (OWLCMS -> OWLCMS), athletes who competed in 3+ meets without a
+        // shared membership number legitimately have 2+ qualifying >=80% duplicate profiles.
+        // Auto-link all of them when homonym-safety checks pass (no conflicting real DOB,
+        // no shared meet_id); otherwise fall through to REVIEW_NEEDED.
+        let intraOwlcmsSafety = null;
+        if (sCode === 'OWLCMS' && tCode === 'OWLCMS' && autoLinkCandidates.length >= 2) {
+            intraOwlcmsSafety = await checkIntraOwlcmsMultiMatchSafety(
+                supabase,
+                sourceProfile.id,
+                autoLinkCandidates.map(x => x.candidate.id)
+            );
+        }
+
+        if (autoLinkCandidates.length === 1 || (intraOwlcmsSafety && intraOwlcmsSafety.safe)) {
             const winner = autoLinkCandidates[0];
             const bestCandidate = winner.candidate;
             const bestScore = winner.result.score;
-            const bestBreakdown = winner.result.breakdown;
+            const isIntraMultiDup = autoLinkCandidates.length >= 2 && sCode === 'OWLCMS' && tCode === 'OWLCMS';
+            const bestBreakdown = isIntraMultiDup
+                ? [
+                    ...winner.result.breakdown,
+                    `Intra-OWLCMS multi-duplicate auto-link (${autoLinkCandidates.length} exact-match profiles verified: no conflicting birth dates or shared meets)`
+                ]
+                : winner.result.breakdown;
             const additionalCandidates = qualifyingList
                 .slice(1, 6)
                 .map(x => ({
@@ -825,52 +900,60 @@ async function main() {
                     breakdown: x.result.breakdown
                 }));
 
+            const targetsToLink = isIntraMultiDup ? autoLinkCandidates : [winner];
             const aliasKey = makeExistingAliasKey(sCode, sourceProfile.id, tCode, bestCandidate.id);
             const alreadyLinked = aliasKey ? existingAliasesSet.has(aliasKey) : false;
 
-            console.log(`  🎯 MATCH: [${sCode}:${sourceProfile.id}] "${sourceProfile.name}" ── [${tCode}:${bestCandidate.id}] "${bestCandidate.name}" (Score: ${bestScore}${alreadyLinked ? ' | already linked' : ''})`);
+            console.log(`  🎯 MATCH: [${sCode}:${sourceProfile.id}] "${sourceProfile.name}" ── [${tCode}:${bestCandidate.id}] "${bestCandidate.name}"${isIntraMultiDup ? ` (+${autoLinkCandidates.length - 1} more duplicate profiles)` : ''} (Score: ${bestScore}${alreadyLinked ? ' | already linked' : ''})`);
             console.log(`     Evidence: ${bestBreakdown.join(', ')}`);
 
             if (!isDryRun) {
-                if (!alreadyLinked) {
+                let aliasInsertFailed = false;
+                for (const targetEntry of targetsToLink) {
+                    const targetCand = targetEntry.candidate;
+                    const tKey = makeExistingAliasKey(sCode, sourceProfile.id, tCode, targetCand.id);
+                    if (tKey && existingAliasesSet.has(tKey)) continue;
+
                     const aliasPayload = {
-                        match_confidence: bestScore,
-                        manual_override: bestBreakdown.includes('Candidate explicitly whitelisted in shared mappings')
+                        match_confidence: targetEntry.result.score,
+                        manual_override: targetEntry.result.breakdown.includes('Candidate explicitly whitelisted in shared mappings')
                     };
 
                     if (sCode === 'IWF' && tCode === 'USAW') {
                         aliasPayload.iwf_db_lifter_id = sourceProfile.id;
-                        aliasPayload.usaw_lifter_id = bestCandidate.id;
+                        aliasPayload.usaw_lifter_id = targetCand.id;
                     } else if (sCode === 'USAW' && tCode === 'IWF') {
                         aliasPayload.usaw_lifter_id = sourceProfile.id;
-                        aliasPayload.iwf_db_lifter_id = bestCandidate.id;
+                        aliasPayload.iwf_db_lifter_id = targetCand.id;
                     } else if (sCode === 'USAW' && tCode === 'OWLCMS') {
                         aliasPayload.usaw_lifter_id = sourceProfile.id;
-                        aliasPayload.owlcms_lifter_id = bestCandidate.id;
+                        aliasPayload.owlcms_lifter_id = targetCand.id;
                     } else if (sCode === 'OWLCMS' && tCode === 'USAW') {
                         aliasPayload.owlcms_lifter_id = sourceProfile.id;
-                        aliasPayload.usaw_lifter_id = bestCandidate.id;
+                        aliasPayload.usaw_lifter_id = targetCand.id;
                     } else if (sCode === 'IWF' && tCode === 'OWLCMS') {
                         aliasPayload.iwf_db_lifter_id = sourceProfile.id;
-                        aliasPayload.owlcms_lifter_id = bestCandidate.id;
+                        aliasPayload.owlcms_lifter_id = targetCand.id;
                     } else if (sCode === 'OWLCMS' && tCode === 'IWF') {
                         aliasPayload.owlcms_lifter_id = sourceProfile.id;
-                        aliasPayload.iwf_db_lifter_id = bestCandidate.id;
+                        aliasPayload.iwf_db_lifter_id = targetCand.id;
                     } else if (sCode === 'IWF' && tCode === 'IWF') {
-                        aliasPayload.iwf_db_lifter_id = Math.min(sourceProfile.id, bestCandidate.id);
-                        aliasPayload.iwf_db_lifter_id_2 = Math.max(sourceProfile.id, bestCandidate.id);
+                        aliasPayload.iwf_db_lifter_id = Math.min(sourceProfile.id, targetCand.id);
+                        aliasPayload.iwf_db_lifter_id_2 = Math.max(sourceProfile.id, targetCand.id);
                     } else if (sCode === 'OWLCMS' && tCode === 'OWLCMS') {
-                        aliasPayload.owlcms_lifter_id = Math.min(sourceProfile.id, bestCandidate.id);
-                        aliasPayload.owlcms_lifter_id_2 = Math.max(sourceProfile.id, bestCandidate.id);
+                        aliasPayload.owlcms_lifter_id = Math.min(sourceProfile.id, targetCand.id);
+                        aliasPayload.owlcms_lifter_id_2 = Math.max(sourceProfile.id, targetCand.id);
                     }
 
                     const aliasResult = await insertAlias(supabase, aliasPayload);
                     if (!aliasResult.inserted && !aliasResult.alreadyExists) {
                         console.error(`    ⚠️ Alias was not inserted: ${aliasResult.error?.message || 'blocked by an alias guard'}. Evaluation remains unchanged.`);
-                        continue;
+                        aliasInsertFailed = true;
+                        break;
                     }
-                    if (aliasKey) existingAliasesSet.add(aliasKey);
+                    if (tKey) existingAliasesSet.add(tKey);
                 }
+                if (aliasInsertFailed) continue;
 
                 const updated = await updateEvaluationIfUnchanged(supabase, task, {
                         status: 'MATCHED',
@@ -882,8 +965,9 @@ async function main() {
                             target: bestCandidate,
                             score: bestScore,
                             breakdown: bestBreakdown,
-                            match_tier: winner.result.matchTier,
+                            match_tier: isIntraMultiDup ? 'INTRA_OWLCMS_MULTI_DUPLICATE' : winner.result.matchTier,
                             candidate_count: qualifyingList.length,
+                            ...(isIntraMultiDup ? { linked_duplicate_ids: autoLinkCandidates.map(x => x.candidate.id) } : {}),
                             additional_candidates: additionalCandidates,
                             cohort: cohortKey,
                             rejected_candidate_ids: Array.from(rejectedCandidateIds)
@@ -903,7 +987,9 @@ async function main() {
             const reviewBreakdown = isMultiCandidateTie
                 ? [
                     ...top.result.breakdown,
-                    `Multi-candidate tie (${autoLinkCandidates.length} qualifying targets >= 80%): routed to manual review to distinguish duplicate profiles from homonyms`
+                    intraOwlcmsSafety && intraOwlcmsSafety.reason
+                        ? `Multi-candidate tie (${autoLinkCandidates.length} qualifying targets >= 80%): ${intraOwlcmsSafety.reason}`
+                        : `Multi-candidate tie (${autoLinkCandidates.length} qualifying targets >= 80%): routed to manual review to distinguish duplicate profiles from homonyms`
                 ]
                 : top.result.breakdown;
 
