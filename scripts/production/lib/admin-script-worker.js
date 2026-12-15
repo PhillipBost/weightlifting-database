@@ -149,6 +149,21 @@ const SCRIPT_REGISTRY = Object.freeze({
             '--limit'
         ])
     }),
+    rebuild_athlete_shards: Object.freeze({
+        relativePath: 'scripts/production/rebuild-athlete-shards.js',
+        summaryMarker: '__SHARD_REBUILD_SUMMARY_JSON__:',
+        booleanFlags: new Set([
+            '--dry-run',
+            '-d',
+            '--clusters-only',
+            '--refresh-benchmarks'
+        ]),
+        valueFlags: new Set([
+            '--federation',
+            '--ids',
+            '--limit'
+        ])
+    }),
     consolidate_duplicate_profiles: Object.freeze({
         relativePath: 'scripts/production/consolidate-duplicate-profiles.js',
         summaryMarker: null,

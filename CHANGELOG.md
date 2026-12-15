@@ -4,6 +4,10 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Added] - 2026-12-15 (Eastern Standard Time)
 
+- **Universal Federation-Agnostic Athlete Shard Rebuilder (`scripts/production/rebuild-athlete-shards.js`, `scripts/production/lib/admin-script-worker.js`)**:
+  - Added `scripts/production/rebuild-athlete-shards.js` supporting `--federation=<all|usaw|iwf|owlcms>`, `--ids=<id1,id2,...>`, `--clusters-only`, `--refresh-benchmarks`, `--dry-run`, and `--limit=<n>`, reusing a single PostgreSQL client with connected-component alias deduplication and emitting `__SHARD_REBUILD_SUMMARY_JSON__:`.
+  - Registered `rebuild_athlete_shards` in `SCRIPT_REGISTRY` in `scripts/production/lib/admin-script-worker.js` for allowlisted execution from `public.admin_script_runs`.
+
 - **Federation-Attributed `memberships` Array in Compiled Open Weightlifting Competition Management System (OWLCMS) Athlete Shards (`scripts/production/assembler.js`)**:
   - Added `owlcms_memberships_agg` CTE in `generateAthlete()` across `all_owlcms_internal_ids`, joining `owlcms_lifters.membership_federation_id` (with issuing-federation fallback from `owlcms_meets`) against `public.federation_registry` and `public.federation_localizations` to emit a deduplicated `memberships` array (`federation_id`, `federation_name`, `federation_code`, `membership_number`, `status: null`) without affecting `linked_usaw_id`.
 
