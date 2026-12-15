@@ -2,6 +2,13 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2026-12-15 (Eastern Standard Time)
+
+- **Preserve Alternate Names in `historical_names` for Intra-Open Weightlifting Competition Management System (OWLCMS) Linked Profiles (`scripts/production/assembler.js`, `tests/assembler-historical-names.test.js`)**:
+  - Updated `summarizeFederationNames()` and `buildHistoricalNamesByShard()` in `scripts/production/assembler.js` to skip punctuation-stripping `isMinorClericalTypo()` folding for `source === 'owlcms'`, preserving hyphen/punctuation alternate names (e.g., `"Aizen Alexandre Villeneuve"` alongside `"Aizen-Alexandre Villeneuve"`) via whitespace-normalized case-insensitive comparison and emitting them with `source: 'owlcms'`, `kind: 'federation_name'`.
+  - Added `owlcms_cluster_names` aggregation across `all_owlcms_internal_ids` in `generateAthlete()` so distinct verbatim `owlcms_lifters.athlete_name` values across an alias cluster are preserved even for 0-result cluster members.
+  - Added Jest unit test coverage in `tests/assembler-historical-names.test.js`.
+
 ## [Fixed] - 2026-12-14 (Eastern Standard Time)
 
 - **Intra-Open Weightlifting Competition Management System (OWLCMS) Symmetrical Evaluation Queueing & Canonical Pairwise Ordering (`scripts/production/run-athlete-linking-evaluator.js`, `scripts/production/owlcms-importer.js`)**:

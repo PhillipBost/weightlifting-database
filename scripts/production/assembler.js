@@ -246,6 +246,9 @@ function summarizeFederationNames(source, results, canonicalName, options = {}) 
     const canonicalNorm = normalizeName(cleanCanonical);
     const suppressedFormerNorms = options.suppressedFormerNorms || new Set();
     const approvedFormerReviews = Array.isArray(options.approvedFormerReviews) ? options.approvedFormerReviews : [];
+    const skipMinorTypoFold = Boolean(options.skipMinorTypoFold);
+    const alternateKind = options.alternateKind || 'former';
+    const clusterNames = Array.isArray(options.clusterNames) ? options.clusterNames : [];
 
     const groupMap = new Map();
     const addResultToGroup = (normKey, displayName, parsedDate) => {
@@ -289,7 +292,7 @@ function summarizeFederationNames(source, results, canonicalName, options = {}) 
         }
 
         const norm = normalizeName(rawName);
-        if (canonicalNorm && norm !== canonicalNorm && isMinorClericalTypo(rawName, cleanCanonical)) {
+        if (!skipMinorTypoFold && canonicalNorm && norm !== canonicalNorm && isMinorClericalTypo(rawName, cleanCanonical)) {
             // Fold minor clerical typos / punctuation-only variants into canonical stats, never emitting as former name
             addResultToGroup(canonicalNorm, cleanCanonical, parsedDate);
             continue;
@@ -332,19 +335,41 @@ function summarizeFederationNames(source, results, canonicalName, options = {}) 
     for (const [norm, group] of groupMap.entries()) {
         if (norm === canonicalNorm) continue;
         if (isDataDefectString(group.name)) continue;
-        if (cleanCanonical && isMinorClericalTypo(group.name, cleanCanonical)) continue;
+        if (!skipMinorTypoFold && cleanCanonical && isMinorClericalTypo(group.name, cleanCanonical)) continue;
         if (suppressedFormerNorms.has(norm)) continue;
 
         seenFormerNorms.add(norm);
         formerEntries.push(finalizeDateBounds({
             name: group.name,
             source,
-            kind: 'former',
+            kind: alternateKind,
             start_year: group.start_year,
             end_year: group.end_year,
             first_seen: group.first_seen,
             last_seen: group.last_seen,
             meet_count: group.meet_count
+        }));
+    }
+
+    // Preserve distinct verbatim cluster names (e.g. linked OWLCMS profiles with 0 meet results)
+    for (const rawClusterName of clusterNames) {
+        const cleanClusterName = (rawClusterName || '').trim();
+        if (!cleanClusterName) continue;
+        const norm = normalizeName(cleanClusterName);
+        if (!norm || norm === canonicalNorm || seenFormerNorms.has(norm) || suppressedFormerNorms.has(norm)) continue;
+        if (isDataDefectString(cleanClusterName)) continue;
+        if (!skipMinorTypoFold && cleanCanonical && isMinorClericalTypo(cleanClusterName, cleanCanonical)) continue;
+
+        seenFormerNorms.add(norm);
+        formerEntries.push(finalizeDateBounds({
+            name: cleanClusterName,
+            source,
+            kind: alternateKind,
+            start_year: null,
+            end_year: null,
+            first_seen: null,
+            last_seen: null,
+            meet_count: 0
         }));
     }
 
@@ -399,6 +424,7 @@ function buildHistoricalNamesByShard({
     usawResults = [],
     iwfResults = [],
     owlcmsResults = [],
+    owlcmsClusterNames = [],
     nameChangeReviews = []
 } = {}) {
     const cleanUsawName = (usawAthleteName || '').trim() || null;
@@ -437,7 +463,11 @@ function buildHistoricalNamesByShard({
             approvedFormerReviews: approvedUsawFormerReviews
         }),
         iwf: summarizeFederationNames('iwf', iwfResults, canonicalIwfName),
-        owlcms: summarizeFederationNames('owlcms', owlcmsResults, canonicalOwlcmsName)
+        owlcms: summarizeFederationNames('owlcms', owlcmsResults, canonicalOwlcmsName, {
+            skipMinorTypoFold: true,
+            alternateKind: 'federation_name',
+            clusterNames: owlcmsClusterNames
+        })
     };
 
     const fallbackPrimaryName = cleanUsawName || canonicalIwfName || canonicalOwlcmsName || null;
@@ -1394,6 +1424,10 @@ async function generateAthlete(params, externalClient = null) {
                 ol.lifter_id as prime_owlcms_id,
                 ol.athlete_name as owlcms_athlete_name,
                 ol.country_code as owlcms_country_code,
+                COALESCE(
+                    (SELECT jsonb_agg(DISTINCT athlete_name) FROM owlcms_lifters WHERE lifter_id IN (SELECT id FROM all_owlcms_internal_ids) AND athlete_name IS NOT NULL),
+                    '[]'::jsonb
+                ) as owlcms_cluster_names,
                 COALESCE(ura.results, '[]'::jsonb) as usaw_results,
                 COALESCE(ira.results, '[]'::jsonb) as iwf_results,
                 COALESCE(ora.results, '[]'::jsonb) as owlcms_results,
@@ -1553,6 +1587,7 @@ async function generateAthlete(params, externalClient = null) {
             usawResults: usawRes,
             iwfResults: iwfRes,
             owlcmsResults: owlcmsRes,
+            owlcmsClusterNames: row.owlcms_cluster_names || [],
             nameChangeReviews: row.name_change_reviews || []
         });
         const defaultShardType = row.usaw_athlete_name ? 'usaw' : (canonicalIwfName ? 'iwf' : 'owlcms');

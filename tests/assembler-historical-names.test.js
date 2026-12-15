@@ -263,7 +263,7 @@ describe('assembler historical_names chronological sorting & federation attribut
                 {
                     name: 'DOE, Jane',
                     source: 'owlcms',
-                    kind: 'former',
+                    kind: 'federation_name',
                     start_year: 2023,
                     end_year: 2023,
                     first_seen: '2023-05-15',
@@ -276,7 +276,7 @@ describe('assembler historical_names chronological sorting & federation attribut
                 {
                     name: 'DOE, Jane',
                     source: 'owlcms',
-                    kind: 'former',
+                    kind: 'federation_name',
                     start_year: 2023,
                     end_year: 2023,
                     first_seen: '2023-05-15',
@@ -295,6 +295,34 @@ describe('assembler historical_names chronological sorting & federation attribut
                 }
             ]);
             expect(byShard.owlcms.some(e => e.name === 'SMITH, Jane')).toBe(false);
+        });
+
+        test('Aizen-Alexandre Villeneuve (#295) / Aizen Alexandre Villeneuve (#822): preserves hyphen/punctuation alternate name across intra-OWLCMS cluster', () => {
+            const byShard = buildHistoricalNamesByShard({
+                owlcmsAthleteName: 'Aizen-Alexandre Villeneuve',
+                owlcmsResults: [
+                    { lifter_name: 'Aizen-Alexandre Villeneuve', date: '2025-03-15' },
+                    { lifter_name: 'Aizen Alexandre Villeneuve', date: '2024-05-11' }
+                ],
+                owlcmsClusterNames: [
+                    'Aizen-Alexandre Villeneuve',
+                    'Aizen Alexandre Villeneuve'
+                ]
+            });
+
+            expect(byShard.owlcms).toEqual([
+                {
+                    name: 'Aizen Alexandre Villeneuve',
+                    source: 'owlcms',
+                    kind: 'federation_name',
+                    start_year: 2024,
+                    end_year: 2024,
+                    first_seen: '2024-05-11',
+                    last_seen: '2024-05-11',
+                    meet_count: 1
+                }
+            ]);
+            expect(byShard.owlcms.some(e => e.name === 'Aizen-Alexandre Villeneuve')).toBe(false);
         });
     });
 });
