@@ -51,6 +51,105 @@ function mapCountryCodeToName(code) {
     return COUNTRY_MAP[code] || null;
 }
 
+/**
+ * Parse composite OWLCMS category strings (e.g., "JR F 77", "YTH F 77",
+ * "SR M >110", "M40 F 63+", "W30_F58", "W35", "U17 M 73", "P17_F61",
+ * "YTH_F999", "Col&Uni F >86", "LC_F45", "OPEN") into canonical
+ * `{ age_category, weight_class }`.
+ * Maps OWLCMS 999 open-top-weight sentinels to `weight_class: null`.
+ */
+function parseOwlcmsCategory(rawCategory) {
+    if (!rawCategory || typeof rawCategory !== 'string') {
+        return { age_category: null, weight_class: null };
+    }
+    const raw = rawCategory.trim();
+    if (!raw) return { age_category: null, weight_class: null };
+
+    const formatWeight = (numStr, isPlus) => {
+        if (!numStr) return null;
+        const num = Number(numStr);
+        if (isNaN(num) || num <= 0 || num >= 999) return null;
+        return `${numStr}${isPlus ? '+' : ''}kg`;
+    };
+
+    const resolveAgePrefix = (prefixRaw) => {
+        if (!prefixRaw) return null;
+        const p = prefixRaw.trim();
+        const up = p.toUpperCase();
+
+        // Standard international / domestic age divisions
+        if (up === 'SR' || up === 'PSR' || up === 'SSR' || up === 'SENIOR') return 'Senior';
+        if (up === 'JR' || up === 'JUNIOR') return 'Junior';
+        if (up === 'YTH' || up === 'YOUTH') return 'Youth';
+        if (up === 'OPEN') return 'Open';
+
+        // Under-age divisions: U11, U13, U15, U17, U20, P15, P17, S17, S20
+        const uMatch = up.match(/^(?:U|P|S)(\d{2})$/);
+        if (uMatch) return `U${uMatch[1]}`;
+
+        // Masters divisions: M30..M90, W30..W90, F30..F90, AM30..AM90, AW30..AW90
+        const mMatch = up.match(/^(?:A?[MW]|F)(\d{2})$/);
+        if (mMatch) {
+            const ageNum = parseInt(mMatch[1], 10);
+            if (ageNum >= 30 && ageNum <= 95 && ageNum % 5 === 0) {
+                return `Masters ${ageNum}`;
+            }
+        }
+
+        // Quebec school / collegiate / developmental divisions
+        if (up === 'COL&UNI' || up === 'C/U' || up === 'CU') return 'Collegiate/University';
+        if (up === 'JUV' || up === 'JV') return 'Juvenile';
+        if (up === 'CAD') return 'Cadet';
+        if (up === 'BEN' || up === 'BJ') return 'Benjamin';
+        if (up === 'MINI') return 'Mini';
+
+        return null;
+    };
+
+    // 1. Standalone Masters code without weight class (e.g., "W35", "M70", "AW50", "AM60")
+    if (/^(?:A?[MW]|F)\d{2}$/i.test(raw)) {
+        return { age_category: resolveAgePrefix(raw), weight_class: null };
+    }
+
+    // 2. Standalone "OPEN"
+    if (/^OPEN$/i.test(raw)) {
+        return { age_category: 'Open', weight_class: null };
+    }
+
+    // 3. Underscore-separated composite (e.g., "JR_F48", "W30_F58", "JUV F_F59", "C/U M_M102", "YTH_F999", "LC_F45")
+    const underscoreMatch = raw.match(/^(.+?)_([MF])\s*(>)?(\d+(?:\.\d+)?)(\+)?$/i);
+    if (underscoreMatch) {
+        const prefixPart = underscoreMatch[1].trim().replace(/\s+[MF]$/i, '').trim();
+        const isPlus = Boolean(underscoreMatch[3] || underscoreMatch[5]);
+        return {
+            age_category: resolveAgePrefix(prefixPart),
+            weight_class: formatWeight(underscoreMatch[4], isPlus)
+        };
+    }
+
+    // 4. Space-separated composite (e.g., "JR F 77", "YTH F 77", "SR M >110", "M40 F 63+", "Col&Uni F >86", "U17 M 73")
+    const spaceMatch = raw.match(/^(.+?)\s+([MF])\s+(>)?(\d+(?:\.\d+)?)(\+)?$/i);
+    if (spaceMatch) {
+        const isPlus = Boolean(spaceMatch[3] || spaceMatch[5]);
+        return {
+            age_category: resolveAgePrefix(spaceMatch[1]),
+            weight_class: formatWeight(spaceMatch[4], isPlus)
+        };
+    }
+
+    // 5. Fallback: gender + weight only (e.g., "F 77", "M >110", "F63+")
+    const simpleMatch = raw.match(/^([MF])\s*(>)?(\d+(?:\.\d+)?)(\+)?$/i);
+    if (simpleMatch) {
+        const isPlus = Boolean(simpleMatch[2] || simpleMatch[4]);
+        return {
+            age_category: null,
+            weight_class: formatWeight(simpleMatch[3], isPlus)
+        };
+    }
+
+    return { age_category: resolveAgePrefix(raw), weight_class: null };
+}
+
 function normalizeName(s) {
     return (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
 }
@@ -1274,6 +1373,7 @@ async function generateAthlete(params, externalClient = null) {
                             'city', m.city,
                             'venue', m.country,
                             'country_code', r.country_code,
+                            'club_name', COALESCE(NULLIF(BTRIM(r.raw_payload->>'club'), ''), ol_r.club_name),
                             'organizer', m.organizer,
                             'category', r.category,
                             'weight_class', r.category,
@@ -1615,7 +1715,14 @@ async function generateAthlete(params, externalClient = null) {
         }
         const usawRes = row.usaw_results || [];
         const iwfRes = row.iwf_results || [];
-        const owlcmsRes = row.owlcms_results || [];
+        const owlcmsRes = (row.owlcms_results || []).map(r => {
+            const parsedCat = parseOwlcmsCategory(r.category);
+            return {
+                ...r,
+                age_category: parsedCat.age_category,
+                weight_class: parsedCat.weight_class
+            };
+        });
 
         // Greedy detection: Find most recent non-null birth year and gender across history
         const birthYear = usawRes.find(r => r.birth_year)?.birth_year 
@@ -1679,17 +1786,17 @@ async function generateAthlete(params, externalClient = null) {
             external_links: externalLinks,
             usaw_results: row.usaw_results,
             iwf_results: row.iwf_results,
-            owlcms_results: row.owlcms_results,
+            owlcms_results: owlcmsRes,
             achievements: aggregateAchievements(row.usaw_rankings),
             population_percentiles: {
                 usaw: getAthletePercentiles(row.usaw_results, gender, 'usaw', birthYear),
                 iwf: getAthletePercentiles(row.iwf_results, gender, 'iwf', birthYear),
-                owlcms: getAthletePercentiles(row.owlcms_results, gender, 'owlcms', birthYear)
+                owlcms: getAthletePercentiles(owlcmsRes, gender, 'owlcms', birthYear)
             },
             historical_stats: {
                 usaw: getYearlySnapshots(row.usaw_results, gender, 'usaw', birthYear),
                 iwf: getYearlySnapshots(row.iwf_results, gender, 'iwf', birthYear),
-                owlcms: getYearlySnapshots(row.owlcms_results, gender, 'owlcms', birthYear)
+                owlcms: getYearlySnapshots(owlcmsRes, gender, 'owlcms', birthYear)
             }
         };
 
@@ -2290,5 +2397,6 @@ module.exports = {
     buildUsawExternalLinks,
     detectAndStageShardConflicts,
     parseResultDateToIso,
-    buildHistoricalNamesByShard
+    buildHistoricalNamesByShard,
+    parseOwlcmsCategory
 };

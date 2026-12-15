@@ -13,6 +13,10 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Fixed] - 2026-12-15 (Eastern Standard Time)
 
+- **Populate `age_category`, Normalized `weight_class`, and Per-Result `club_name` on `owlcms_results` in Athlete Shards (`scripts/production/assembler.js`, `tests/assembler-owlcms-category.test.js`)**:
+  - Added `parseOwlcmsCategory()` to parse composite Open Weightlifting Competition Management System (OWLCMS) `category` strings (space- and underscore-separated Senior/Junior/Youth/U-age/Masters/Quebec school codes, `>` / `+` super-heavyweights, and `999` sentinels) into canonical `age_category` and `weight_class` (`"77kg"`, `"110+kg"`, or `null`) while preserving raw `category`.
+  - Added per-result `club_name` (`COALESCE(NULLIF(BTRIM(r.raw_payload->>'club'), ''), ol_r.club_name)`) to `owlcms_results_agg` in `scripts/production/assembler.js`, with Jest unit tests in `tests/assembler-owlcms-category.test.js`.
+
 - **Preserve Alternate Names in `historical_names` for Intra-Open Weightlifting Competition Management System (OWLCMS) Linked Profiles (`scripts/production/assembler.js`, `tests/assembler-historical-names.test.js`)**:
   - Updated `summarizeFederationNames()` and `buildHistoricalNamesByShard()` in `scripts/production/assembler.js` to skip punctuation-stripping `isMinorClericalTypo()` folding for `source === 'owlcms'`, preserving hyphen/punctuation alternate names (e.g., `"Aizen Alexandre Villeneuve"` alongside `"Aizen-Alexandre Villeneuve"`) via whitespace-normalized case-insensitive comparison and emitting them with `source: 'owlcms'`, `kind: 'federation_name'`.
   - Added `owlcms_cluster_names` aggregation across `all_owlcms_internal_ids` in `generateAthlete()` so distinct verbatim `owlcms_lifters.athlete_name` values across an alias cluster are preserved even for 0-result cluster members.
