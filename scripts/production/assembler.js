@@ -1532,24 +1532,48 @@ async function generateAthlete(params, externalClient = null) {
                             'city', m.city,
                             'venue', m.country,
                             'country_code', r.country_code,
+                            'federation_short_code', COALESCE(
+                                NULLIF(BTRIM(fr_m.short_code), ''),
+                                (
+                                    SELECT NULLIF(BTRIM(fl_m.acronym), '')
+                                    FROM public.federation_localizations fl_m
+                                    WHERE fl_m.federation_id = fr_m.id
+                                      AND fl_m.acronym IS NOT NULL
+                                      AND BTRIM(fl_m.acronym) <> ''
+                                      AND fl_m.valid_until IS NULL
+                                    ORDER BY (fl_m.full_name = fr_m.canonical_name) DESC, fl_m.valid_from DESC NULLS LAST
+                                    LIMIT 1
+                                )
+                            ),
                             'club_name', COALESCE(
-                                NULLIF(BTRIM(r.raw_payload->>'club'), ''),
+                                CASE
+                                    WHEN NULLIF(BTRIM(r.raw_payload->>'club'), '') IS NOT NULL
+                                         AND BTRIM(r.raw_payload->>'club') !~ '^-?[0-9]+$'
+                                    THEN BTRIM(r.raw_payload->>'club')
+                                    ELSE NULL
+                                END,
                                 (
                                     SELECT NULLIF(BTRIM(mt.team_name), '')
                                     FROM public.owlcms_meet_teams mt
                                     WHERE mt.meet_id = r.meet_id
                                       AND mt.team_code = (r.raw_payload->>'team')
                                       AND mt.team_kind <> 'delegation'
+                                      AND BTRIM(mt.team_name) !~ '^-?[0-9]+$'
                                     LIMIT 1
                                 ),
                                 CASE
                                     WHEN NULLIF(BTRIM(r.raw_payload->>'team'), '') IS NOT NULL
-                                         AND BTRIM(r.raw_payload->>'team') !~ '^[0-9]+$'
+                                         AND BTRIM(r.raw_payload->>'team') !~ '^-?[0-9]+$'
                                          AND BTRIM(r.raw_payload->>'team') !~ '^[A-Z]{3}$'
                                     THEN BTRIM(r.raw_payload->>'team')
                                     ELSE NULL
                                 END,
-                                ol_r.club_name
+                                CASE
+                                    WHEN NULLIF(BTRIM(ol_r.club_name), '') IS NOT NULL
+                                         AND BTRIM(ol_r.club_name) !~ '^-?[0-9]+$'
+                                    THEN BTRIM(ol_r.club_name)
+                                    ELSE NULL
+                                END
                             ),
                             'organizer', m.organizer,
                             'category', r.category,
@@ -1610,6 +1634,7 @@ async function generateAthlete(params, externalClient = null) {
                     ) as results
                 FROM owlcms_meet_results r
                 JOIN owlcms_meets m ON r.meet_id = m.meet_id
+                LEFT JOIN public.federation_registry fr_m ON fr_m.id = m.federation_id
                 LEFT JOIN owlcms_lifters ol_r ON r.lifter_id = ol_r.lifter_id
                 WHERE r.lifter_id IN (SELECT id FROM all_owlcms_internal_ids)
             ),

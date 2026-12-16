@@ -778,10 +778,19 @@ async function importOwlcmsJson(data, options = {}) {
             birthYear = parseInt(ath.yearOfBirth || ath.birthYear, 10);
         }
         
-        // Resolve club / team
-        let clubName = ath.club || null;
-        if (!clubName && ath.team !== undefined && teamMap.has(ath.team)) {
-            clubName = teamMap.get(ath.team);
+        // Resolve club / team (guard against unresolved signed/unsigned numeric OWLCMS V1 team.id hashes)
+        let clubName = ath.club ? String(ath.club).trim() : null;
+        if (clubName && /^-?\d+$/.test(clubName)) {
+            clubName = teamMap.get(clubName) || teamMap.get(Number(clubName)) || null;
+        }
+        if (!clubName && ath.team !== undefined && ath.team !== null) {
+            const mapped = teamMap.get(ath.team) || teamMap.get(String(ath.team));
+            if (mapped) {
+                clubName = String(mapped).trim();
+            }
+        }
+        if (clubName && /^-?\d+$/.test(clubName)) {
+            clubName = null;
         }
         
         // Strictly resolve canonical IOC 3-letter country code (no raw non-IOC fallback)
