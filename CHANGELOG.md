@@ -2,6 +2,11 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2026-12-16 (Eastern Standard Time)
+
+- **Emit Per-Source `historical_names` Entries in Athlete Shards (`scripts/production/assembler.js`)**:
+  - Updated `buildHistoricalNamesByShard()` in `scripts/production/assembler.js` to deduplicate `historical_names` per `(source, normalized_name)` rather than globally across sources. When linked USA Weightlifting (USAW) and Open Weightlifting Competition Management System (OWLCMS) profiles share a name (e.g., `"Kristen Pearn"` on International Weightlifting Federation (IWF) athlete `/athlete/iwf/22166`), both `{ source: "usaw" }` and `{ source: "owlcms" }` entries are now emitted so toggling USAW off while keeping OWLCMS on still renders the OWLCMS alternate name.
+
 ## [Added] - 2026-12-15 (Eastern Standard Time)
 
 - **Canonical Display Name Selection, Typo Suppression on `public.athlete_aliases`, and Non-USA Weightlifting (USAW) Name Typo Resolution (`migrations/add_canonical_display_name_and_non_usaw_name_typo_rpc.sql`, `scripts/production/assembler.js`, `tests/assembler-historical-names.test.js`, `SCHEMA.md`)**:

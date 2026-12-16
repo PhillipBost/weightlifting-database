@@ -811,13 +811,14 @@ function buildHistoricalNamesByShard({
         const primaryName = canonicalDisplayName || summaries[shardSource]?.canonicalName || fallbackPrimaryName;
         const primaryNorm = normalizeName(primaryName);
         const entries = [];
-        const seenNorms = new Set();
+        const seenKeys = new Set();
 
         const pushIfAllowed = (entry) => {
             if (!entry || !entry.name) return;
             const norm = normalizeName(entry.name);
-            if (!norm || norm === primaryNorm || suppressedAlternateNorms.has(norm) || seenNorms.has(norm)) return;
-            seenNorms.add(norm);
+            const dedupeKey = `${entry.source || shardSource}:${norm}`;
+            if (!norm || norm === primaryNorm || suppressedAlternateNorms.has(norm) || seenKeys.has(dedupeKey)) return;
+            seenKeys.add(dedupeKey);
             entries.push(entry);
         };
 
