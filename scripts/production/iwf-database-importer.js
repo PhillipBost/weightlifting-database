@@ -1234,6 +1234,7 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
                 directNameUpdates++;
                 updatedAthletes.push({
                     db_lifter_id: match.db_lifter_id,
+                    iwf_lifter_id: match.iwf_lifter_id || ath.iwf_lifter_id || null,
                     db_result_id: match.db_result_id,
                     updated_result_rows: mismatchedResultIds.length,
                     weight_class: ath.weight_class,
@@ -1265,6 +1266,12 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
             console.log(`    - Previously resolved (skipped):     ${previouslyResolved.length}`);
             console.log(`    - Determined distinct (mismatch):    ${distinctMismatches}`);
             console.log(`  Failed updates:                        ${failedUpdates}`);
+            if (updatedAthletes.length > 0) {
+                console.log(`\n  ✏️  Direct Name Updates (${updatedAthletes.length}):`);
+                updatedAthletes.forEach((u, idx) => {
+                    console.log(`     ${idx + 1}. "${u.old_name}" -> "${u.new_name}" (DB #${u.db_lifter_id}, IWF ${u.iwf_lifter_id || 'N/A'}, ${u.weight_class}, ${u.updated_result_rows} result row(s))`);
+                });
+            }
             if (flaggedForReview.length > 0) {
                 console.log(`\n  📋 Newly Staged for Review (category = 'iwf_duplicate'):`);
                 flaggedForReview.forEach((f, idx) => {
@@ -1949,6 +1956,7 @@ async function runBatchEvents(events, options = {}) {
         if (options.syncNames && batchSummary.results.length > 1) {
             const syncResults = batchSummary.results.filter(r => r?.importStats?.syncNames);
             const sumField = (f) => syncResults.reduce((acc, r) => acc + (r.importStats[f] || 0), 0);
+            const allDirectUpdates = syncResults.flatMap(r => (r.importStats.updatedAthletes || []).map(x => ({ ...x, meetId: r.importStats.iwf_meet_id || r.iwf_meet_id || r.eventId })));
             const allNewlyStaged = syncResults.flatMap(r => (r.importStats.flaggedForReview || []).map(x => ({ ...x, meetId: r.iwf_meet_id || r.eventId })));
             const allUnmatched = syncResults.flatMap(r => (r.importStats.unmatchedAthletes || []).map(x => ({ ...x, meetId: r.iwf_meet_id || r.eventId })));
             const allLocked = syncResults.flatMap(r => (r.importStats.lockedAthletes || []).map(x => ({ ...x, meetId: r.iwf_meet_id || r.eventId })));
@@ -1966,6 +1974,12 @@ async function runBatchEvents(events, options = {}) {
             console.log(`  Determined distinct (mismatch):        ${sumField('distinctMismatches')}`);
             console.log(`  Failed updates:                        ${sumField('failedUpdates')}`);
 
+            if (allDirectUpdates.length > 0) {
+                console.log(`\n  ✏️  All Direct Name Updates (${allDirectUpdates.length}):`);
+                allDirectUpdates.forEach((u, idx) => {
+                    console.log(`     ${idx + 1}. [Meet ${u.meetId}] "${u.old_name}" -> "${u.new_name}" (DB #${u.db_lifter_id}, IWF ${u.iwf_lifter_id || 'N/A'}, ${u.weight_class}, ${u.updated_result_rows} result row(s))`);
+                });
+            }
             if (allNewlyStaged.length > 0) {
                 console.log(`\n  📋 All Newly Staged for Review (${allNewlyStaged.length}):`);
                 allNewlyStaged.forEach((f, idx) => {
