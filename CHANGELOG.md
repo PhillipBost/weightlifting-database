@@ -8,6 +8,7 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Fixed] - 2026-12-16 (Eastern Standard Time)
 
+- The cross-federation athlete linker now reports rejected, approved, and pending candidates separately. Its review summary counts only successful inserts and reports zero newly staged pairs during dry runs.
 - Forwarded IWF dry-run, force, athlete and limit options to the importer. A dated event link now supports importing a newly discovered competition without a cached year file.
 
 - **Emit Per-Source `historical_names` Entries in Athlete Shards (`scripts/production/assembler.js`)**:

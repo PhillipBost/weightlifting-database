@@ -1045,39 +1045,58 @@ async function run() {
         });
     }
 
+    let ambiguousStagedToReview = 0;
     if (allAmbiguousToStage.length > 0) {
-        console.log(`\nStaging ${allAmbiguousToStage.length} ambiguous cross-federation candidates to admin_review_queue...`);
+        console.log(`\nCross-federation ambiguous candidates: ${allAmbiguousToStage.length}`);
         try {
-            const { data: existingQ } = await supabase
-                .from('admin_review_queue')
-                .select('primary_entity_id, candidate_entity_id')
-                .eq('category', 'cross_federation');
-
-            const existingSet = new Set(
-                (existingQ || []).map(q => `${q.primary_entity_id}-${q.candidate_entity_id}`)
-            );
-
-            const queueRecords = allAmbiguousToStage.filter(
-                rec => !existingSet.has(`${rec.primary_entity_id}-${rec.candidate_entity_id}`)
-            );
-
-            if (queueRecords.length > 0) {
-                if (!isDryRun) {
-                    const { error: insErr } = await supabase.from('admin_review_queue').insert(queueRecords);
-                    if (insErr) {
-                        console.error('  ❌ Error inserting ambiguous cross_federation items:', insErr.message);
-                    } else {
-                        console.log(`  ✅ Staged ${queueRecords.length} new ambiguous cross_federation pairs into admin_review_queue.`);
-                    }
-                } else {
-                    console.log(`  [DRY RUN] Would stage ${queueRecords.length} new ambiguous cross_federation pairs into admin_review_queue.`);
+            const pairKey = row => `${row.primary_entity_id}-${row.candidate_entity_id}`;
+            const existing = new Map();
+            // Read every page and count only the latest queue entry per pair.
+            const pageSize = 1000;
+            for (let offset = 0; ; offset += pageSize) {
+                const { data, error } = await supabase
+                    .from('admin_review_queue')
+                    .select('primary_entity_id, candidate_entity_id, status')
+                    .eq('category', 'cross_federation')
+                    .order('created_at', { ascending: false, nullsFirst: false })
+                    .order('id', { ascending: false })
+                    .range(offset, offset + pageSize - 1);
+                if (error) throw error;
+                for (const row of data) {
+                    const key = pairKey(row);
+                    if (!existing.has(key)) existing.set(key, row.status);
                 }
-            } else {
-                console.log('  ✓ All ambiguous cross-federation pairs already staged in admin_review_queue.');
+                if (data.length < pageSize) break;
+            }
+
+            const counts = { REJECTED: 0, APPROVED: 0, PENDING: 0, OTHER: 0 };
+            const queueRecords = [];
+            for (const record of allAmbiguousToStage) {
+                const key = pairKey(record);
+                if (!existing.has(key)) {
+                    queueRecords.push(record);
+                    continue;
+                }
+                const status = existing.get(key);
+                counts[Object.hasOwn(counts, status) ? status : 'OTHER']++;
+            }
+            console.log(`  Previously rejected: ${counts.REJECTED}`);
+            console.log(`  Previously approved: ${counts.APPROVED}`);
+            console.log(`  Already pending: ${counts.PENDING}`);
+            if (counts.OTHER) console.log(`  Other existing statuses: ${counts.OTHER}`);
+
+            if (isDryRun) {
+                console.log(`  [DRY RUN] Would stage: ${queueRecords.length}`);
+            } else if (queueRecords.length > 0) {
+                const { error, count } = await supabase.from('admin_review_queue')
+                    .insert(queueRecords, { count: 'exact' });
+                if (error) throw error;
+                ambiguousStagedToReview = count ?? queueRecords.length;
             }
         } catch (qErr) {
             console.error('  ⚠️ Error checking/staging ambiguous pairs to admin_review_queue:', qErr.message);
         }
+        console.log(`  Newly staged: ${ambiguousStagedToReview}`);
     }
 
     function emitSummary() {
@@ -1090,7 +1109,7 @@ async function run() {
             newUsawAliasesInserted: newUsawAliases.length,
             alreadyLinkedUsawAliases: alreadyLinkedCount,
             owlcmsMatchesFound: verifiedIwfOwlcmsAliases.length,
-            ambiguousStagedToReview: allAmbiguousToStage.length,
+            ambiguousStagedToReview,
             isDryRun,
             isReEvaluate,
             executionTimeMs: Date.now() - startTime
