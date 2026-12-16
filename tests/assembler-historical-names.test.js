@@ -570,5 +570,61 @@ describe('assembler historical_names chronological sorting & federation attribut
 
             expect(byShard.iwf).toEqual([]);
         });
+
+        test('Authoritative athlete_name_overrides supersedes legacy data_hygiene_typo suppressions so manual_former_names are emitted', () => {
+            const nameChangeReviews = [
+                {
+                    category: 'data_hygiene_typo',
+                    status: 'RESOLVED',
+                    primary_entity_type: 'iwf_lifters',
+                    resolution_action: 'APPROVE_CORRECTION',
+                    canonical_display_name: 'DALMIZRAK Busranur',
+                    original_name: 'NUR DALMIZRAK Busra',
+                    current_name: 'Busranur DALMIZRAK',
+                    suppress_original_name: true,
+                    suppressed_names: ['NUR DALMIZRAK Busra', 'Busranur DALMIZRAK'],
+                    resolved_at: '2026-12-16T10:00:00Z'
+                }
+            ];
+            const nameOverrides = [
+                {
+                    entity_type: 'iwf_lifters',
+                    entity_id: 52590,
+                    canonical_display_name: 'DALMIZRAK Busranur',
+                    suppressed_names: ['Busranur DALMIZRAK'],
+                    manual_former_names: [
+                        { name: 'NUR DALMIZRAK Busra', start_year: 2014, end_year: 2014, kind: 'former' }
+                    ],
+                    updated_at: '2026-12-16T12:00:00Z'
+                }
+            ];
+
+            const policy = resolveClusterNamePolicy({ nameChangeReviews, nameOverrides });
+            expect(policy.suppressedNames).toEqual(['Busranur DALMIZRAK']);
+            expect(policy.manualFormerNames).toHaveLength(1);
+
+            const byShard = buildHistoricalNamesByShard({
+                iwfAthleteName: 'Busranur DALMIZRAK',
+                iwfResults: [
+                    { lifter_name: 'Busranur DALMIZRAK', date: 'Dec 06, 2016' }
+                ],
+                nameChangeReviews,
+                nameOverrides
+            });
+
+            expect(byShard.iwf).toEqual([
+                {
+                    name: 'NUR DALMIZRAK Busra',
+                    source: 'iwf',
+                    kind: 'former',
+                    start_year: 2014,
+                    end_year: 2014,
+                    first_seen: null,
+                    last_seen: null,
+                    meet_count: 0,
+                    manual: true
+                }
+            ]);
+        });
     });
 });

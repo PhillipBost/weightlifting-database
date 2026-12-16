@@ -644,10 +644,18 @@ function resolveClusterNamePolicy({
         }
     }
 
+    const overrideEntityTypes = new Set();
+    for (const ov of (Array.isArray(nameOverrides) ? nameOverrides : [])) {
+        if (!ov || typeof ov !== 'object') continue;
+        if (ov.entity_type) overrideEntityTypes.add(ov.entity_type);
+    }
+
     for (const rev of (Array.isArray(nameChangeReviews) ? nameChangeReviews : [])) {
         if (!rev || typeof rev !== 'object') continue;
         if (rev.category !== 'data_hygiene_typo') continue;
         if (rev.resolution_action === 'VERIFY_NO_CHANGE') continue;
+        // Authoritative public.athlete_name_overrides supersedes legacy data_hygiene_typo suppressions
+        if (rev.primary_entity_type && overrideEntityTypes.has(rev.primary_entity_type)) continue;
         const suppressOrig = rev.suppress_original_name === true || rev.suppress_original_name === 'true';
         if (!suppressOrig) continue;
         const toSuppress = [
@@ -667,11 +675,6 @@ function resolveClusterNamePolicy({
         }
     }
 
-    if (canonicalNorm) {
-        suppressedAlternateNorms.delete(canonicalNorm);
-        suppressedDisplayByNorm.delete(canonicalNorm);
-    }
-
     const manualFormerNames = [];
     const seenManualNorms = new Set();
     for (const ov of (Array.isArray(nameOverrides) ? nameOverrides : [])) {
@@ -683,7 +686,10 @@ function resolveClusterNamePolicy({
             if (!item || typeof item !== 'object') continue;
             const cleanName = (item.name || '').trim();
             const norm = normalizeName(cleanName);
-            if (!norm || norm === canonicalNorm || suppressedAlternateNorms.has(norm) || seenManualNorms.has(norm)) continue;
+            if (!norm || norm === canonicalNorm || seenManualNorms.has(norm)) continue;
+            // Explicitly configured manual former names take precedence over any legacy suppression
+            suppressedAlternateNorms.delete(norm);
+            suppressedDisplayByNorm.delete(norm);
             seenManualNorms.add(norm);
             const startYear = (item.start_year !== null && item.start_year !== undefined && Number.isInteger(Number(item.start_year)))
                 ? Number(item.start_year)
@@ -704,6 +710,11 @@ function resolveClusterNamePolicy({
                 manual: true
             });
         }
+    }
+
+    if (canonicalNorm) {
+        suppressedAlternateNorms.delete(canonicalNorm);
+        suppressedDisplayByNorm.delete(canonicalNorm);
     }
 
     return {
