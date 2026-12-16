@@ -683,11 +683,7 @@ function buildHistoricalNamesByShard({
     const federationOrder = ['usaw', 'iwf', 'owlcms'];
 
     const buildForSource = (shardSource) => {
-        // OWLCMS shards render the compiled cluster athlete_name (fallbackPrimaryName),
-        // so anchor primaryName to fallbackPrimaryName when building OWLCMS historical_names.
-        const primaryName = shardSource === 'owlcms'
-            ? fallbackPrimaryName
-            : (canonicalDisplayName || summaries[shardSource]?.canonicalName || fallbackPrimaryName);
+        const primaryName = canonicalDisplayName || summaries[shardSource]?.canonicalName || fallbackPrimaryName;
         const primaryNorm = normalizeName(primaryName);
         const entries = [];
         const seenNorms = new Set();
@@ -700,8 +696,8 @@ function buildHistoricalNamesByShard({
             entries.push(entry);
         };
 
-        // 1. Same-federation canonical (when different from shard primaryName) and former names
-        if ((canonicalDisplayName || shardSource === 'owlcms') && summaries[shardSource]?.canonicalEntry) {
+        // 1. Same-federation canonical (when different from cluster canonicalDisplayName) and former names
+        if (canonicalDisplayName && summaries[shardSource]?.canonicalEntry) {
             pushIfAllowed(summaries[shardSource].canonicalEntry);
         }
         for (const former of (summaries[shardSource]?.formerEntries || [])) {
@@ -1953,10 +1949,9 @@ async function generateAthlete(params, externalClient = null) {
         ) ? canonicalDisplayName : rawCanonicalIwfName;
 
         const rawCanonicalOwlcmsName = row.owlcms_athlete_name;
-        const canonicalOwlcmsName = (
-            canonicalDisplayName &&
-            (canonicalScope === 'owlcms' || (rawCanonicalOwlcmsName && suppressedAlternateNorms.has(normalizeName(rawCanonicalOwlcmsName))))
-        ) ? canonicalDisplayName : rawCanonicalOwlcmsName;
+        const canonicalOwlcmsName = rawCanonicalOwlcmsName
+            ? (canonicalDisplayName || rawCanonicalOwlcmsName)
+            : null;
 
         const athleteName = canonicalDisplayName || row.usaw_athlete_name || canonicalIwfName || canonicalOwlcmsName;
 

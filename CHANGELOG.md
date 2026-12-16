@@ -22,9 +22,9 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Fixed] - 2026-12-15 (Eastern Standard Time)
 
-- **Open Weightlifting Competition Management System (OWLCMS) Shard `historical_names` Parity With Linked International Weightlifting Federation (IWF) / USA Weightlifting (USAW) Profiles (`scripts/production/assembler.js`, `tests/assembler-historical-names.test.js`)**:
-  - Updated `buildForSource('owlcms')` in `scripts/production/assembler.js` to anchor `primaryName` on the compiled cluster `athlete_name` (`fallbackPrimaryName`) and emit `summaries.owlcms.canonicalEntry` whenever it differs from `athlete_name` and is not suppressed, ensuring cross-federation OWLCMS shards (e.g., `owlcms-2696` / `Isabella Brown` linked to `iwf-18463` / `BROWN Isabella Janay Macmillan`) include the underlying OWLCMS name in `historical_names` matching the linked IWF/USAW shard.
-  - Added regression test coverage in `tests/assembler-historical-names.test.js`.
+- **Open Weightlifting Competition Management System (OWLCMS) Shard `owlcms_athlete_name` & Toggle-Gated `historical_names` (`scripts/production/assembler.js`, `tests/assembler-historical-names.test.js`)**:
+  - Updated `scripts/production/assembler.js` so `owlcms_athlete_name` emits the OWLCMS profile's own name (overridden when an explicit administrator `canonical_display_name` exists on the cluster) and `buildForSource('owlcms')` anchors OWLCMS shard `historical_names` on `owlcms_athlete_name`—omitting itself and emitting linked International Weightlifting Federation (IWF) / USA Weightlifting (USAW) names with `source: 'iwf' | 'usaw'` for toggle-gated display.
+  - Added regression test coverage in `tests/assembler-historical-names.test.js` for `Isabella Brown` (`owlcms-2696`) ↔ `BROWN Isabella Janay Macmillan` (`iwf-18463`).
 
 - **Prevent International Weightlifting Federation (IWF) `name + country` Fallback From Colliding Across Distinct `iwf_lifter_id`s (`scripts/production/iwf-lifter-manager.js`)**:
   - Updated `findOrCreateLifter()` in `scripts/production/iwf-lifter-manager.js` so that when an incoming athlete has a non-null `iwf_lifter_id`, Step 2 (`name + country` fallback) excludes existing rows that already carry a different non-null `iwf_lifter_id` and blocks attaching to legacy `iwf_lifter_id IS NULL` rows with a conflicting `birth_year`, ensuring new athletes (e.g., `NGUYEN Thi Van`, IWF ID `10482`, born `1999`) create their own `iwf_lifters` row instead of merging onto a homonym (`9510`, born `1998`).
