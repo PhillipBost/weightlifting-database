@@ -1,4 +1,4 @@
-const { parseOwlcmsCategory } = require('../scripts/production/assembler');
+const { parseOwlcmsCategory, resolveShardCountry } = require('../scripts/production/assembler');
 
 describe('parseOwlcmsCategory', () => {
     test('parses space-separated standard OWLCMS categories', () => {
@@ -43,5 +43,50 @@ describe('parseOwlcmsCategory', () => {
         expect(parseOwlcmsCategory('OPEN')).toEqual({ age_category: 'Open', weight_class: null });
         expect(parseOwlcmsCategory(null)).toEqual({ age_category: null, weight_class: null });
         expect(parseOwlcmsCategory('')).toEqual({ age_category: null, weight_class: null });
+    });
+});
+
+describe('resolveShardCountry', () => {
+    test('Leïla Molnar (OWLCMS-only, null lifter country_code, CAN in owlcms_results): resolves CAN instead of defaulting to USA', () => {
+        expect(resolveShardCountry({
+            usawInternalId: null,
+            owlcmsCountryCode: null,
+            owlcmsResults: [{ country_code: 'CAN' }]
+        })).toEqual({
+            countryCode: 'CAN',
+            countryName: 'Canada'
+        });
+    });
+
+    test('never defaults non-USAW athletes with no resolved country to USA', () => {
+        expect(resolveShardCountry({
+            usawInternalId: null,
+            owlcmsCountryCode: null,
+            owlcmsResults: []
+        })).toEqual({
+            countryCode: null,
+            countryName: null
+        });
+    });
+
+    test('defaults USAW athletes without an IWF country to USA / United States', () => {
+        expect(resolveShardCountry({
+            usawInternalId: 42001
+        })).toEqual({
+            countryCode: 'USA',
+            countryName: 'United States'
+        });
+    });
+
+    test('prefers IWF country_code and country_name when present', () => {
+        expect(resolveShardCountry({
+            usawInternalId: 42001,
+            iwfCountryCode: 'CAN',
+            iwfCountryName: 'Canada',
+            owlcmsCountryCode: 'CAN'
+        })).toEqual({
+            countryCode: 'CAN',
+            countryName: 'Canada'
+        });
     });
 });

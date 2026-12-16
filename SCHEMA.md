@@ -622,6 +622,13 @@ The owner-run migration `migrations/add_canonical_display_name_and_non_usaw_name
 
 It also extends `public.alias_review_snapshot()` to include both fields in `alias_edges` and adds `public.resolve_name_typo_review(p_review_id text, p_action text, p_canonical_display_name text, p_suppress_original_name boolean, p_reason text, p_actor_id uuid)` to transactionally resolve Open Weightlifting Competition Management System (OWLCMS) (`primary_entity_type = 'owlcms_lifters'`) and International Weightlifting Federation (IWF) (`primary_entity_type = 'iwf_lifters'`) `data_hygiene_typo` reviews in `public.admin_review_queue` (standalone or clustered). On `APPROVE_CORRECTION`, the Remote Procedure Call (RPC) synchronizes `canonical_display_name` / `suppress_alternate_name` on connected `public.athlete_aliases` edges, persists `evidence->'name_typo_resolution'`, enqueues all affected entities into `public.athlete_shard_queue`, notifies `athlete_shard_event`, and updates any linked `public.issue_tickets` / `public.issue_ticket_events` rows. Raw source table `athlete_name` values remain untouched so future re-scrapes or re-uploads never revert administrator canonical display name selections.
 
+### `v_owlcms_search_index_athletes` (Omnisearch Metadata View)
+
+Defined in `migrations/sync_owlcms_lifters_latest_club_country_and_search_view.sql` (`WITH (security_invoker = true)`, `SELECT` granted to `anon`, `authenticated`, `service_role`). Pre-resolves per-lifter Omnisearch metadata for `public.owlcms_lifters`:
+- `membership_federation_code`: `COALESCE(federation_registry.short_code, active federation_localizations.acronym)` for the lifter's `membership_federation_id` (with issuing-federation fallback from `owlcms_meets`), resolving regional/provincial bodies whose `short_code` is `NULL` (e.g., Fédération d'haltérophilie du Québec -> `'FHQ'`).
+- `recent_club` & `all_clubs`: Chronologically ordered (`owlcms_meets.start_date DESC NULLS LAST, r.result_id DESC`) competition club names resolved across `raw_payload->>'club'`, non-delegation `owlcms_meet_teams.team_name`, and `owlcms_lifters.club_name`.
+- `country_code`: Canonical 3-letter International Olympic Committee (IOC) country code resolved across `owlcms_lifters.country_code`, latest `owlcms_meet_results.country_code`, and issuing federation `country_code` with zero `'USA'` fallback.
+
 ### `issue_ticket_events`
 
 Append-only status and audit timeline table supporting reporter tracking timelines and future General Data Protection Regulation (GDPR) compliance logging. Enforces `chk_issue_ticket_events_internal_never_public` (`event_type <> 'internal_note_added' OR is_public = false`).

@@ -52,6 +52,49 @@ function mapCountryCodeToName(code) {
 }
 
 /**
+ * Resolve top-level shard country_code and country_name without defaulting
+ * non-USAW (OWLCMS-only or IWF-only) athletes to 'USA' / 'United States'.
+ */
+function resolveShardCountry({
+    usawInternalId = null,
+    iwfCountryCode = null,
+    iwfCountryName = null,
+    owlcmsCountryCode = null,
+    iwfResults = [],
+    owlcmsResults = []
+} = {}) {
+    const cleanCode = (val) => {
+        if (!val || typeof val !== 'string') return null;
+        const trimmed = val.trim().toUpperCase();
+        return /^[A-Z]{3}$/.test(trimmed) ? trimmed : null;
+    };
+
+    const fromIwfResults = (Array.isArray(iwfResults) ? iwfResults : [])
+        .map(r => cleanCode(r?.country_code))
+        .find(Boolean) || null;
+    const fromOwlcmsResults = (Array.isArray(owlcmsResults) ? owlcmsResults : [])
+        .map(r => cleanCode(r?.country_code))
+        .find(Boolean) || null;
+
+    const countryCode = cleanCode(iwfCountryCode)
+        || (usawInternalId ? 'USA' : null)
+        || cleanCode(owlcmsCountryCode)
+        || fromIwfResults
+        || fromOwlcmsResults
+        || null;
+
+    const cleanIwfName = (iwfCountryName && typeof iwfCountryName === 'string' && iwfCountryName.trim())
+        ? iwfCountryName.trim()
+        : null;
+
+    const countryName = countryCode
+        ? ((cleanCode(iwfCountryCode) === countryCode ? cleanIwfName : null) || mapCountryCodeToName(countryCode) || null)
+        : null;
+
+    return { countryCode, countryName };
+}
+
+/**
  * Parse composite OWLCMS category strings (e.g., "JR F 77", "YTH F 77",
  * "SR M >110", "M40 F 63+", "W30_F58", "W35", "U17 M 73", "P17_F61",
  * "YTH_F999", "Col&Uni F >86", "LC_F45", "OPEN") into canonical
@@ -1489,7 +1532,25 @@ async function generateAthlete(params, externalClient = null) {
                             'city', m.city,
                             'venue', m.country,
                             'country_code', r.country_code,
-                            'club_name', COALESCE(NULLIF(BTRIM(r.raw_payload->>'club'), ''), ol_r.club_name),
+                            'club_name', COALESCE(
+                                NULLIF(BTRIM(r.raw_payload->>'club'), ''),
+                                (
+                                    SELECT NULLIF(BTRIM(mt.team_name), '')
+                                    FROM public.owlcms_meet_teams mt
+                                    WHERE mt.meet_id = r.meet_id
+                                      AND mt.team_code = (r.raw_payload->>'team')
+                                      AND mt.team_kind <> 'delegation'
+                                    LIMIT 1
+                                ),
+                                CASE
+                                    WHEN NULLIF(BTRIM(r.raw_payload->>'team'), '') IS NOT NULL
+                                         AND BTRIM(r.raw_payload->>'team') !~ '^[0-9]+$'
+                                         AND BTRIM(r.raw_payload->>'team') !~ '^[A-Z]{3}$'
+                                    THEN BTRIM(r.raw_payload->>'team')
+                                    ELSE NULL
+                                END,
+                                ol_r.club_name
+                            ),
                             'organizer', m.organizer,
                             'category', r.category,
                             'weight_class', r.category,
@@ -1769,7 +1830,54 @@ async function generateAthlete(params, externalClient = null) {
                 il.country_name as iwf_country_name,
                 ol.lifter_id as prime_owlcms_id,
                 ol.athlete_name as owlcms_athlete_name,
-                ol.country_code as owlcms_country_code,
+                COALESCE(
+                    (
+                        SELECT NULLIF(BTRIM(ol_c.country_code), '')
+                        FROM public.owlcms_lifters ol_c
+                        WHERE ol_c.lifter_id IN (SELECT id FROM all_owlcms_internal_ids)
+                          AND ol_c.country_code IS NOT NULL
+                          AND BTRIM(ol_c.country_code) ~ '^[A-Z]{3}$'
+                        ORDER BY ol_c.updated_at DESC NULLS LAST, ol_c.lifter_id DESC
+                        LIMIT 1
+                    ),
+                    (
+                        SELECT NULLIF(BTRIM(r_c.country_code), '')
+                        FROM public.owlcms_meet_results r_c
+                        JOIN public.owlcms_meets m_c ON m_c.meet_id = r_c.meet_id
+                        WHERE r_c.lifter_id IN (SELECT id FROM all_owlcms_internal_ids)
+                          AND r_c.country_code IS NOT NULL
+                          AND BTRIM(r_c.country_code) ~ '^[A-Z]{3}$'
+                        ORDER BY m_c.start_date DESC NULLS LAST, r_c.result_id DESC
+                        LIMIT 1
+                    ),
+                    (
+                        SELECT NULLIF(BTRIM(mf_c.country_code), '')
+                        FROM public.owlcms_lifters ol_mf
+                        JOIN public.federation_registry mf_c ON mf_c.id = ol_mf.membership_federation_id
+                        WHERE ol_mf.lifter_id IN (SELECT id FROM all_owlcms_internal_ids)
+                          AND mf_c.country_code IS NOT NULL
+                          AND BTRIM(mf_c.country_code) ~ '^[A-Z]{3}$'
+                        ORDER BY ol_mf.lifter_id ASC
+                        LIMIT 1
+                    ),
+                    (
+                        SELECT COALESCE(
+                            CASE WHEN org_fc.level IN ('national', 'regional_state_wso') THEN NULLIF(BTRIM(org_fc.country_code), '') END,
+                            CASE WHEN fed_fc.level IN ('national', 'regional_state_wso') THEN NULLIF(BTRIM(fed_fc.country_code), '') END
+                        )
+                        FROM public.owlcms_meet_results r_fc
+                        JOIN public.owlcms_meets m_fc ON m_fc.meet_id = r_fc.meet_id
+                        LEFT JOIN public.federation_registry org_fc ON org_fc.id = m_fc.organizer_federation_id
+                        LEFT JOIN public.federation_registry fed_fc ON fed_fc.id = m_fc.federation_id
+                        WHERE r_fc.lifter_id IN (SELECT id FROM all_owlcms_internal_ids)
+                          AND (
+                              (org_fc.level IN ('national', 'regional_state_wso') AND org_fc.country_code ~ '^[A-Z]{3}$')
+                              OR (fed_fc.level IN ('national', 'regional_state_wso') AND fed_fc.country_code ~ '^[A-Z]{3}$')
+                          )
+                        ORDER BY m_fc.start_date DESC NULLS LAST, r_fc.result_id DESC
+                        LIMIT 1
+                    )
+                ) as owlcms_country_code,
                 COALESCE(
                     (SELECT jsonb_agg(DISTINCT athlete_name) FROM owlcms_lifters WHERE lifter_id IN (SELECT id FROM all_owlcms_internal_ids) AND athlete_name IS NOT NULL),
                     '[]'::jsonb
@@ -1969,8 +2077,22 @@ async function generateAthlete(params, externalClient = null) {
         const defaultShardType = row.usaw_athlete_name ? 'usaw' : (canonicalIwfName ? 'iwf' : 'owlcms');
         const historicalNames = historicalNamesByShard[defaultShardType] || [];
 
-        const countryCode = row.iwf_country_code || row.owlcms_country_code || 'USA';
-        const countryName = row.iwf_country_name || mapCountryCodeToName(countryCode) || (countryCode === 'CAN' ? 'Canada' : 'United States');
+        const { countryCode, countryName } = resolveShardCountry({
+            usawInternalId: row.usaw_internal_id,
+            iwfCountryCode: row.iwf_country_code,
+            iwfCountryName: row.iwf_country_name,
+            owlcmsCountryCode: row.owlcms_country_code,
+            iwfResults: iwfRes,
+            owlcmsResults: owlcmsRes
+        });
+
+        const owlcmsMemberships = Array.isArray(row.owlcms_memberships) ? row.owlcms_memberships : [];
+        const membershipFederationCode = owlcmsMemberships.find(m => m && m.federation_code)?.federation_code || null;
+        const recentClub = (
+            usawRes.find(r => r && r.club_name && String(r.club_name).trim())?.club_name?.trim()
+            || owlcmsRes.find(r => r && r.club_name && String(r.club_name).trim())?.club_name?.trim()
+            || null
+        );
 
         const data = {
             id: usaw_id || row.prime_iwf_official_id || owlcms_id || usaw_lifter_id,
@@ -1980,7 +2102,9 @@ async function generateAthlete(params, externalClient = null) {
             iwf_lifter_id: row.prime_iwf_official_id,
             db_lifter_id: row.prime_iwf_db_id,
             linked_owlcms_id: row.prime_owlcms_id,
-            memberships: Array.isArray(row.owlcms_memberships) ? row.owlcms_memberships : [],
+            memberships: owlcmsMemberships,
+            membership_federation_code: membershipFederationCode,
+            recent_club: recentClub,
             usaw_athlete_name: row.usaw_athlete_name,
             iwf_athlete_name: canonicalIwfName,
             owlcms_athlete_name: canonicalOwlcmsName,
@@ -2605,6 +2729,7 @@ module.exports = {
     buildUsawExternalLinks,
     detectAndStageShardConflicts,
     parseResultDateToIso,
+    resolveShardCountry,
     resolveClusterNamePolicy,
     buildHistoricalNamesByShard,
     parseOwlcmsCategory

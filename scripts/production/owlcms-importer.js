@@ -803,7 +803,7 @@ async function importOwlcmsJson(data, options = {}) {
             if (supportsMembershipFedColumn) {
                 const res = await supabase
                     .from('owlcms_lifters')
-                    .select('lifter_id, athlete_name, exact_birth_date, country_code')
+                    .select('lifter_id, athlete_name, exact_birth_date, country_code, club_name')
                     .eq('membership_federation_id', membershipFederationId)
                     .eq('membership_number', membership)
                     .eq('gender', gender)
@@ -831,7 +831,8 @@ async function importOwlcmsJson(data, options = {}) {
             lifterId = matchedLifterRow.lifter_id;
             liftersReused++;
 
-            // Non-destructively enrich missing exact_birth_date (prefer non-Jan-1) or country_code
+            // Non-destructively enrich missing exact_birth_date (prefer non-Jan-1), country_code,
+            // and keep club_name synchronized to the chronologically most recent competition.
             const enrichUpdates = {};
             const existingDob = matchedLifterRow.exact_birth_date;
             if (exactBirthDate && !exactBirthDate.endsWith('-01-01') && (!existingDob || String(existingDob).endsWith('-01-01'))) {
@@ -839,6 +840,28 @@ async function importOwlcmsJson(data, options = {}) {
             }
             if (countryCode && !matchedLifterRow.country_code) {
                 enrichUpdates.country_code = countryCode;
+            }
+            const trimmedIncomingClub = clubName ? String(clubName).trim() : '';
+            const trimmedExistingClub = matchedLifterRow.club_name ? String(matchedLifterRow.club_name).trim() : '';
+            if (trimmedIncomingClub && trimmedIncomingClub !== trimmedExistingClub) {
+                if (!trimmedExistingClub) {
+                    enrichUpdates.club_name = trimmedIncomingClub;
+                } else if (startDate) {
+                    const { data: priorMeets } = await supabase
+                        .from('owlcms_meet_results')
+                        .select('owlcms_meets!inner(start_date)')
+                        .eq('lifter_id', lifterId);
+                    let latestPriorDate = null;
+                    for (const pm of (Array.isArray(priorMeets) ? priorMeets : [])) {
+                        const d = pm?.owlcms_meets?.start_date;
+                        if (d && (!latestPriorDate || String(d) > latestPriorDate)) {
+                            latestPriorDate = String(d);
+                        }
+                    }
+                    if (!latestPriorDate || String(startDate) >= latestPriorDate) {
+                        enrichUpdates.club_name = trimmedIncomingClub;
+                    }
+                }
             }
             if (Object.keys(enrichUpdates).length > 0) {
                 await supabase
