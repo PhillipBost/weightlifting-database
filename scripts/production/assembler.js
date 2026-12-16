@@ -683,7 +683,11 @@ function buildHistoricalNamesByShard({
     const federationOrder = ['usaw', 'iwf', 'owlcms'];
 
     const buildForSource = (shardSource) => {
-        const primaryName = canonicalDisplayName || summaries[shardSource]?.canonicalName || fallbackPrimaryName;
+        // OWLCMS shards render the compiled cluster athlete_name (fallbackPrimaryName),
+        // so anchor primaryName to fallbackPrimaryName when building OWLCMS historical_names.
+        const primaryName = shardSource === 'owlcms'
+            ? fallbackPrimaryName
+            : (canonicalDisplayName || summaries[shardSource]?.canonicalName || fallbackPrimaryName);
         const primaryNorm = normalizeName(primaryName);
         const entries = [];
         const seenNorms = new Set();
@@ -696,8 +700,8 @@ function buildHistoricalNamesByShard({
             entries.push(entry);
         };
 
-        // 1. Same-federation canonical (when different from cluster canonicalDisplayName) and former names
-        if (canonicalDisplayName && summaries[shardSource]?.canonicalEntry) {
+        // 1. Same-federation canonical (when different from shard primaryName) and former names
+        if ((canonicalDisplayName || shardSource === 'owlcms') && summaries[shardSource]?.canonicalEntry) {
             pushIfAllowed(summaries[shardSource].canonicalEntry);
         }
         for (const former of (summaries[shardSource]?.formerEntries || [])) {

@@ -239,7 +239,7 @@ describe('assembler historical_names chronological sorting & federation attribut
             ]);
         });
 
-        test('attributes OWLCMS names with source: "owlcms" and never emits self on OWLCMS shards', () => {
+        test('attributes OWLCMS names with source: "owlcms" and aligns OWLCMS shard historical_names with compiled athlete_name', () => {
             const byShard = buildHistoricalNamesByShard({
                 usawAthleteName: 'Jane Smith',
                 owlcmsAthleteName: 'SMITH, Jane',
@@ -250,7 +250,7 @@ describe('assembler historical_names chronological sorting & federation attribut
                 ]
             });
 
-            expect(byShard.usaw).toEqual([
+            const expectedOwlcmsAlternates = [
                 {
                     name: 'SMITH, Jane',
                     source: 'owlcms',
@@ -271,31 +271,42 @@ describe('assembler historical_names chronological sorting & federation attribut
                     last_seen: '2023-05-15',
                     meet_count: 1
                 }
-            ]);
+            ];
 
-            expect(byShard.owlcms).toEqual([
+            expect(byShard.usaw).toEqual(expectedOwlcmsAlternates);
+            expect(byShard.owlcms).toEqual(expectedOwlcmsAlternates);
+            expect(byShard.owlcms.some(e => e.name === 'Jane Smith')).toBe(false);
+        });
+
+        test('Isabella Brown (owlcms-2696) / BROWN Isabella Janay Macmillan (iwf-18463): emits OWLCMS name on OWLCMS shard matching IWF shard', () => {
+            const byShard = buildHistoricalNamesByShard({
+                iwfAthleteName: 'BROWN Isabella Janay Macmillan',
+                owlcmsAthleteName: 'Isabella Brown',
+                iwfResults: [
+                    { lifter_name: 'BROWN Isabella Janay Macmillan', date: 'Jul 12, 2025' }
+                ],
+                owlcmsResults: [
+                    { lifter_name: 'Isabella Brown', date: '2022-05-14' }
+                ],
+                owlcmsClusterNames: ['Isabella Brown']
+            });
+
+            const expected = [
                 {
-                    name: 'DOE, Jane',
+                    name: 'Isabella Brown',
                     source: 'owlcms',
                     kind: 'federation_name',
-                    start_year: 2023,
-                    end_year: 2023,
-                    first_seen: '2023-05-15',
-                    last_seen: '2023-05-15',
-                    meet_count: 1
-                },
-                {
-                    name: 'Jane Smith',
-                    source: 'usaw',
-                    kind: 'federation_name',
-                    start_year: 2025,
-                    end_year: 2025,
-                    first_seen: '2025-04-01',
-                    last_seen: '2025-04-01',
+                    start_year: 2022,
+                    end_year: 2022,
+                    first_seen: '2022-05-14',
+                    last_seen: '2022-05-14',
                     meet_count: 1
                 }
-            ]);
-            expect(byShard.owlcms.some(e => e.name === 'SMITH, Jane')).toBe(false);
+            ];
+
+            expect(byShard.iwf).toEqual(expected);
+            expect(byShard.owlcms).toEqual(expected);
+            expect(byShard.owlcms.some(e => e.name === 'BROWN Isabella Janay Macmillan')).toBe(false);
         });
 
         test('Aizen-Alexandre Villeneuve (#295) / Aizen Alexandre Villeneuve (#822): preserves hyphen/punctuation alternate name across intra-OWLCMS cluster', () => {
