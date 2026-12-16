@@ -561,7 +561,8 @@ function summarizeFederationNames(source, results, canonicalName, options = {}) 
  */
 function resolveClusterNamePolicy({
     aliasPolicies = [],
-    nameChangeReviews = []
+    nameChangeReviews = [],
+    nameOverrides = []
 } = {}) {
     const candidates = [];
 
@@ -593,9 +594,23 @@ function resolveClusterNamePolicy({
         candidates.push({ name, ts, scope });
     }
 
+    for (const ov of (Array.isArray(nameOverrides) ? nameOverrides : [])) {
+        if (!ov || typeof ov !== 'object') continue;
+        const name = (ov.canonical_display_name || '').trim();
+        if (!name) continue;
+        const tsRaw = Date.parse(ov.updated_at || ov.created_at || '');
+        const ts = Number.isNaN(tsRaw) ? 0 : tsRaw;
+        const scope = ov.entity_type === 'owlcms_lifters'
+            ? 'owlcms'
+            : (ov.entity_type === 'iwf_lifters'
+                ? 'iwf'
+                : (ov.entity_type === 'usaw_lifters' ? 'usaw' : 'cluster'));
+        candidates.push({ name, ts, scope });
+    }
+
     let winningCandidate = null;
     for (const c of candidates) {
-        if (!winningCandidate || c.ts > winningCandidate.ts) {
+        if (!winningCandidate || c.ts >= winningCandidate.ts) {
             winningCandidate = c;
         }
     }
@@ -605,6 +620,16 @@ function resolveClusterNamePolicy({
     const canonicalNorm = normalizeName(canonicalDisplayName);
 
     const suppressedAlternateNorms = new Set();
+    const suppressedDisplayByNorm = new Map();
+    const addSuppressed = (raw) => {
+        const clean = (raw || '').trim();
+        const norm = normalizeName(clean);
+        if (!norm) return;
+        suppressedAlternateNorms.add(norm);
+        if (!suppressedDisplayByNorm.has(norm)) {
+            suppressedDisplayByNorm.set(norm, clean);
+        }
+    };
 
     for (const p of (Array.isArray(aliasPolicies) ? aliasPolicies : [])) {
         if (!p || typeof p !== 'object') continue;
@@ -614,7 +639,7 @@ function resolveClusterNamePolicy({
         for (const epName of (Array.isArray(p.endpoint_names) ? p.endpoint_names : [])) {
             const norm = normalizeName(epName);
             if (norm && (!edgeCanonicalNorm || norm !== edgeCanonicalNorm)) {
-                suppressedAlternateNorms.add(norm);
+                addSuppressed(epName);
             }
         }
     }
@@ -627,22 +652,66 @@ function resolveClusterNamePolicy({
         if (!suppressOrig) continue;
         const toSuppress = [
             rev.original_name,
+            rev.current_name,
             ...(Array.isArray(rev.suppressed_names) ? rev.suppressed_names : [])
         ];
         for (const raw of toSuppress) {
-            const norm = normalizeName(raw);
-            if (norm) suppressedAlternateNorms.add(norm);
+            addSuppressed(raw);
+        }
+    }
+
+    for (const ov of (Array.isArray(nameOverrides) ? nameOverrides : [])) {
+        if (!ov || typeof ov !== 'object') continue;
+        for (const raw of (Array.isArray(ov.suppressed_names) ? ov.suppressed_names : [])) {
+            addSuppressed(raw);
         }
     }
 
     if (canonicalNorm) {
         suppressedAlternateNorms.delete(canonicalNorm);
+        suppressedDisplayByNorm.delete(canonicalNorm);
+    }
+
+    const manualFormerNames = [];
+    const seenManualNorms = new Set();
+    for (const ov of (Array.isArray(nameOverrides) ? nameOverrides : [])) {
+        if (!ov || typeof ov !== 'object') continue;
+        const source = ov.entity_type === 'owlcms_lifters'
+            ? 'owlcms'
+            : (ov.entity_type === 'iwf_lifters' ? 'iwf' : 'usaw');
+        for (const item of (Array.isArray(ov.manual_former_names) ? ov.manual_former_names : [])) {
+            if (!item || typeof item !== 'object') continue;
+            const cleanName = (item.name || '').trim();
+            const norm = normalizeName(cleanName);
+            if (!norm || norm === canonicalNorm || suppressedAlternateNorms.has(norm) || seenManualNorms.has(norm)) continue;
+            seenManualNorms.add(norm);
+            const startYear = (item.start_year !== null && item.start_year !== undefined && Number.isInteger(Number(item.start_year)))
+                ? Number(item.start_year)
+                : null;
+            const endYear = (item.end_year !== null && item.end_year !== undefined && Number.isInteger(Number(item.end_year)))
+                ? Number(item.end_year)
+                : null;
+            const kind = item.kind === 'federation_name' ? 'federation_name' : 'former';
+            manualFormerNames.push({
+                name: cleanName,
+                source,
+                kind,
+                start_year: startYear,
+                end_year: endYear,
+                first_seen: null,
+                last_seen: null,
+                meet_count: 0,
+                manual: true
+            });
+        }
     }
 
     return {
         canonicalDisplayName,
         canonicalScope,
-        suppressedAlternateNorms
+        suppressedAlternateNorms,
+        suppressedNames: Array.from(suppressedDisplayByNorm.values()),
+        manualFormerNames
     };
 }
 
@@ -660,7 +729,8 @@ function buildHistoricalNamesByShard({
     owlcmsResults = [],
     owlcmsClusterNames = [],
     nameChangeReviews = [],
-    aliasPolicies = []
+    aliasPolicies = [],
+    nameOverrides = []
 } = {}) {
     const cleanUsawName = (usawAthleteName || '').trim() || null;
     const cleanUsawNorm = normalizeName(cleanUsawName);
@@ -668,8 +738,9 @@ function buildHistoricalNamesByShard({
     const {
         canonicalDisplayName,
         canonicalScope,
-        suppressedAlternateNorms
-    } = resolveClusterNamePolicy({ aliasPolicies, nameChangeReviews });
+        suppressedAlternateNorms,
+        manualFormerNames
+    } = resolveClusterNamePolicy({ aliasPolicies, nameChangeReviews, nameOverrides });
 
     const suppressedUsawFormerNorms = new Set(suppressedAlternateNorms);
     const approvedUsawFormerReviews = [];
@@ -760,6 +831,11 @@ function buildHistoricalNamesByShard({
             for (const former of summary.formerEntries) {
                 pushIfAllowed(former);
             }
+        }
+
+        // 3. Admin-configured manual former names (even with zero competition results)
+        for (const manualEntry of manualFormerNames) {
+            pushIfAllowed(manualEntry);
         }
 
         return entries;
@@ -1696,6 +1772,7 @@ async function generateAthlete(params, externalClient = null) {
                         'resolution_action', arq.evidence->'name_typo_resolution'->>'action',
                         'canonical_display_name', arq.evidence->'name_typo_resolution'->>'canonical_display_name',
                         'original_name', arq.evidence->'name_typo_resolution'->>'original_name',
+                        'current_name', arq.evidence->>'current_name',
                         'suppress_original_name', arq.evidence->'name_typo_resolution'->'suppress_original_name',
                         'suppressed_names', arq.evidence->'name_typo_resolution'->'suppressed_names',
                         'resolved_at', COALESCE(arq.evidence->'name_typo_resolution'->>'resolved_at', arq.resolved_at::text)
@@ -1773,6 +1850,26 @@ async function generateAthlete(params, externalClient = null) {
                     NULLIF(btrim(COALESCE(aa.canonical_display_name, '')), '') IS NOT NULL
                     OR COALESCE(aa.suppress_alternate_name, false) = true
                 )
+            ),
+            name_overrides_agg AS (
+                SELECT COALESCE(
+                    jsonb_agg(
+                        jsonb_build_object(
+                            'entity_type', ano.entity_type,
+                            'entity_id', ano.entity_id,
+                            'canonical_display_name', ano.canonical_display_name,
+                            'suppressed_names', to_jsonb(COALESCE(ano.suppressed_names, ARRAY[]::TEXT[])),
+                            'manual_former_names', COALESCE(ano.manual_former_names, '[]'::jsonb),
+                            'updated_at', ano.updated_at,
+                            'created_at', ano.created_at
+                        ) ORDER BY ano.updated_at DESC NULLS LAST, ano.created_at DESC NULLS LAST
+                    ),
+                    '[]'::jsonb
+                ) AS overrides
+                FROM public.athlete_name_overrides ano
+                WHERE (ano.entity_type = 'usaw_lifters' AND ano.entity_id IN (SELECT id FROM all_usaw_internal_ids))
+                   OR (ano.entity_type = 'iwf_lifters' AND ano.entity_id IN (SELECT id FROM all_iwf_db_ids))
+                   OR (ano.entity_type = 'owlcms_lifters' AND ano.entity_id IN (SELECT id FROM all_owlcms_internal_ids))
             ),
             owlcms_memberships_agg AS (
                 SELECT jsonb_agg(
@@ -1922,6 +2019,7 @@ async function generateAthlete(params, externalClient = null) {
                 COALESCE(urn.rankings, '[]'::jsonb) as usaw_rankings,
                 COALESCE(ncr.reviews, '[]'::jsonb) as name_change_reviews,
                 COALESCE(cap.policies, '[]'::jsonb) as alias_policies,
+                COALESCE(noa.overrides, '[]'::jsonb) as name_overrides,
                 idc.ids as shard_ids
             FROM (SELECT 1) dummy
             LEFT JOIN usaw_lifters ul ON ul.lifter_id = (SELECT id FROM all_usaw_internal_ids LIMIT 1)
@@ -1936,6 +2034,7 @@ async function generateAthlete(params, externalClient = null) {
             LEFT JOIN usaw_rankings_agg urn ON true
             LEFT JOIN name_change_reviews_agg ncr ON true
             LEFT JOIN cluster_alias_policies cap ON true
+            LEFT JOIN name_overrides_agg noa ON true
             LEFT JOIN id_collector idc ON true;
         `;
 
@@ -2068,11 +2167,14 @@ async function generateAthlete(params, externalClient = null) {
 
         const aliasPolicies = Array.isArray(row.alias_policies) ? row.alias_policies : [];
         const nameChangeReviews = Array.isArray(row.name_change_reviews) ? row.name_change_reviews : [];
+        const nameOverrides = Array.isArray(row.name_overrides) ? row.name_overrides : [];
         const {
             canonicalDisplayName,
             canonicalScope,
-            suppressedAlternateNorms
-        } = resolveClusterNamePolicy({ aliasPolicies, nameChangeReviews });
+            suppressedAlternateNorms,
+            suppressedNames,
+            manualFormerNames
+        } = resolveClusterNamePolicy({ aliasPolicies, nameChangeReviews, nameOverrides });
 
         const latestIwfLifterName = iwfRes.find(r => r.lifter_name && r.lifter_name.trim())?.lifter_name?.trim() || null;
         const rawCanonicalIwfName = latestIwfLifterName || row.iwf_athlete_name;
@@ -2097,7 +2199,8 @@ async function generateAthlete(params, externalClient = null) {
             owlcmsResults: owlcmsRes,
             owlcmsClusterNames: row.owlcms_cluster_names || [],
             nameChangeReviews,
-            aliasPolicies
+            aliasPolicies,
+            nameOverrides
         });
         const defaultShardType = row.usaw_athlete_name ? 'usaw' : (canonicalIwfName ? 'iwf' : 'owlcms');
         const historicalNames = historicalNamesByShard[defaultShardType] || [];
@@ -2139,6 +2242,16 @@ async function generateAthlete(params, externalClient = null) {
             country_name: countryName,
             gender: gender,
             historical_names: historicalNames,
+            name_overrides: {
+                canonical_display_name: canonicalDisplayName,
+                suppressed_names: suppressedNames,
+                manual_former_names: manualFormerNames.map(({ name, start_year, end_year, kind }) => ({
+                    name,
+                    start_year,
+                    end_year,
+                    kind
+                }))
+            },
             usaw_profiles: usawProfiles,
             external_links: externalLinks,
             usaw_results: row.usaw_results,

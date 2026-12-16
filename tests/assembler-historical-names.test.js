@@ -498,5 +498,77 @@ describe('assembler historical_names chronological sorting & federation attribut
             expect(policy.suppressedAlternateNorms.has('thierry gauhtier')).toBe(true);
             expect(policy.suppressedAlternateNorms.has('thierry gauthier')).toBe(false);
         });
+
+        test('Standalone IWF (/athlete/iwf/13310): suppresses Busranur DALMIZRAK (2016) via athlete_name_overrides and merges manual_former_names', () => {
+            const byShard = buildHistoricalNamesByShard({
+                iwfAthleteName: 'Busranur DALMIZRAK',
+                iwfResults: [
+                    { lifter_name: 'Busranur DALMIZRAK', date: 'Dec 06, 2016' }
+                ],
+                nameOverrides: [
+                    {
+                        entity_type: 'iwf_lifters',
+                        entity_id: 13310,
+                        canonical_display_name: 'DALMIZRAK Busranur',
+                        suppressed_names: ['  busranur   dalmizrak '],
+                        manual_former_names: [
+                            { name: 'NUR DALMIZRAK Busra', start_year: null, end_year: null, kind: 'former' },
+                            { name: 'DALMIZRAK B.', start_year: 2018, end_year: 2020, kind: 'former' }
+                        ],
+                        updated_at: '2026-12-16T15:00:00Z'
+                    }
+                ]
+            });
+
+            expect(byShard.iwf).toEqual([
+                {
+                    name: 'NUR DALMIZRAK Busra',
+                    source: 'iwf',
+                    kind: 'former',
+                    start_year: null,
+                    end_year: null,
+                    first_seen: null,
+                    last_seen: null,
+                    meet_count: 0,
+                    manual: true
+                },
+                {
+                    name: 'DALMIZRAK B.',
+                    source: 'iwf',
+                    kind: 'former',
+                    start_year: 2018,
+                    end_year: 2020,
+                    first_seen: null,
+                    last_seen: null,
+                    meet_count: 0,
+                    manual: true
+                }
+            ]);
+        });
+
+        test('Standalone IWF data_hygiene_typo review with current_name suppresses result-level spelling even when original_name matches canonical', () => {
+            const byShard = buildHistoricalNamesByShard({
+                iwfAthleteName: 'DALMIZRAK Busranur',
+                iwfResults: [
+                    { lifter_name: 'Busranur DALMIZRAK', date: 'Dec 06, 2016' }
+                ],
+                nameChangeReviews: [
+                    {
+                        category: 'data_hygiene_typo',
+                        status: 'RESOLVED',
+                        primary_entity_type: 'iwf_lifters',
+                        resolution_action: 'APPROVE_CORRECTION',
+                        canonical_display_name: 'DALMIZRAK Busranur',
+                        original_name: 'DALMIZRAK Busranur',
+                        current_name: 'Busranur DALMIZRAK',
+                        suppress_original_name: true,
+                        suppressed_names: [],
+                        resolved_at: '2026-12-16T14:00:00Z'
+                    }
+                ]
+            });
+
+            expect(byShard.iwf).toEqual([]);
+        });
     });
 });
