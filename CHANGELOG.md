@@ -2,7 +2,13 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Added] - 2026-12-16 (Eastern Standard Time)
+
+- Added International Weightlifting Federation (IWF) archive coverage, a latest imported competition function, official publication discovery and source snapshots for revision comparisons. The [frontend contract](docs/IWF_RESULTS_DISCOVERY.md) describes administrative access and incomplete scans.
+
 ## [Fixed] - 2026-12-16 (Eastern Standard Time)
+
+- Forwarded IWF dry-run, force, athlete and limit options to the importer. A dated event link now supports importing a newly discovered competition without a cached year file.
 
 - **Emit Per-Source `historical_names` Entries in Athlete Shards (`scripts/production/assembler.js`)**:
   - Updated `buildHistoricalNamesByShard()` in `scripts/production/assembler.js` to deduplicate `historical_names` per `(source, normalized_name)` rather than globally across sources. When linked USA Weightlifting (USAW) and Open Weightlifting Competition Management System (OWLCMS) profiles share a name (e.g., `"Kristen Pearn"` on International Weightlifting Federation (IWF) athlete `/athlete/iwf/22166`), both `{ source: "usaw" }` and `{ source: "owlcms" }` entries are now emitted so toggling USAW off while keeping OWLCMS on still renders the OWLCMS alternate name.

@@ -733,6 +733,12 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
             console.log(`\n✓ Meet already exists: ${existingMeet.meet || existingMeet.Meet} (ID: ${existingMeet.iwf_meet_id})`);
 
             const resultsCheck = await meetManager.checkMeetHasResults(existingMeet.db_meet_id || existingMeet.iwf_meet_id);
+            if (resultsCheck.hasResults && options.date && options.url) {
+                const { data, error } = await config.supabaseIWF.from('iwf_archive_coverage')
+                    .select('has_results').eq('db_meet_id', existingMeet.db_meet_id).single();
+                if (error) throw new Error(error.message);
+                resultsCheck.hasResults = data.has_results;
+            }
 
             if (resultsCheck.hasResults) {
                 console.log(`✓ Meet already has ${resultsCheck.count} results`);
@@ -797,6 +803,8 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
             console.log(`✓ Overriding cached meet URL with user-provided URL: ${options.url}`);
             meetMetadata.URL = options.url;
         }
+
+        if (options.date && options.url) meetMetadata.Date = options.date;
 
         // Determine target URL with priority:
         // 1. Explicit CLI --url option
@@ -1650,6 +1658,9 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
             return summary;
         }
 
+        if (options.date && options.url && !require('./lib/iwf-results-fingerprint').hasLifts(scraperResult)) {
+            throw new Error('No recorded lifts at the requested event source');
+        }
         // Step 4: Upsert meet record
         console.log(`\n📝 Upserting meet record...`);
         const meet = await meetManager.upsertIWFMeet(meetMetadata);
@@ -1678,6 +1689,7 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
             {
                 batchSize: options.batchSize || 100,
                 delayMs: options.delayMs || 200,
+                limit: options.limit || null,
                 athleteName: options.athleteName || null
             }
         );
@@ -1703,6 +1715,26 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
         // Step 6c: Refresh static meet shard
         if (!options.dryRun && (meet.iwf_meet_id || eventId)) {
             await triggerMeetShardRefresh('iwf', meet.iwf_meet_id || eventId, { supabase: config.supabaseIWF });
+        }
+
+        const baseline = require('./lib/iwf-results-fingerprint').snapshot(
+            scraperResult, importStats.total, options, meet, targetScrapeUrl);
+        summary.snapshotRecorded = false;
+        if (baseline) {
+            // Compare the complete published page with the scraper's saved tab data.
+            // A missing or stale tab must never become a revision baseline.
+            let publishedHash;
+            try {
+                const html = await require('./iwf-results-discovery').fetchPage(targetScrapeUrl);
+                publishedHash = require('./lib/iwf-publications').detail(html).hash;
+            } catch (err) {
+                console.warn('Source comparison unavailable: ' + err.message);
+            }
+            if (publishedHash === baseline.results_hash) {
+                const { error } = await config.supabaseIWF.from('iwf_result_source_snapshots').insert(baseline);
+                if (error) throw new Error('Results imported but source snapshot failed: ' + error.message);
+                summary.snapshotRecorded = true;
+            }
         }
 
         // Step 7: Print summary

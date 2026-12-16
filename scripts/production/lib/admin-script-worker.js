@@ -199,6 +199,12 @@ const SCRIPT_REGISTRY = Object.freeze({
             '--athlete-name'
         ])
     }),
+    iwf_results_discovery: Object.freeze({
+        relativePath: 'scripts/production/iwf-results-discovery.js',
+        summaryMarker: '__IWF_DISCOVERY_SUMMARY_JSON__:',
+        booleanFlags: new Set(),
+        valueFlags: new Set(['--from-year', '--to-year'])
+    }),
     iwf_scraper: Object.freeze({
         relativePath: 'scripts/production/iwf-main.js',
         summaryMarker: null,
@@ -212,6 +218,7 @@ const SCRIPT_REGISTRY = Object.freeze({
         ]),
         valueFlags: new Set([
             '--event-id',
+            '--date',
             '--url',
             '--year',
             '--mode',

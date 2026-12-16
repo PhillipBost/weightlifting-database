@@ -56,10 +56,11 @@ const EVENT_DELAY_MS = config.TIMING.EVENT_DELAY_MS;
  * // --year 2025 --limit 10
  * // Returns: { year: 2025, eventId: null, fromYear: null, toYear: null, date: null, limit: 10, skipYTDBackfill: false }
  */
-function parseArguments() {
-    const argv = minimist(process.argv.slice(2), {
-        string: ['year', 'event-id', 'from-year', 'to-year', 'date', 'limit', 'url'],
-        boolean: ['help', 'skip-ytd-backfill']
+function parseArguments(input = process.argv.slice(2)) {
+    const argv = minimist(input, {
+        string: ['year', 'event-id', 'from-year', 'to-year', 'date', 'limit', 'url', 'athlete-name'],
+        alias: { d: 'dry-run', f: 'force' },
+        boolean: ['help', 'skip-ytd-backfill', 'dry-run', 'force']
     });
 
     if (argv.help) {
@@ -67,7 +68,16 @@ function parseArguments() {
         process.exit(0);
     }
 
+    if (argv.url && (!argv['event-id'] || !require('./lib/iwf-results-fingerprint').validSource(argv.url, argv['event-id']))) {
+        throw new Error('Expected an official results link matching --event-id');
+    }
+    if (argv.date && (!argv['event-id'] || require('./lib/iwf-publications').dateOf(argv.date) !== argv.date ||
+        argv.date.slice(0, 4) !== argv.year)) throw new Error('Invalid event date or mismatched year');
+    if (argv.limit !== undefined && !/^[1-9]\d*$/.test(argv.limit)) throw new Error('Invalid athlete limit');
     return {
+        dryRun: argv['dry-run'],
+        force: argv.force,
+        athleteName: argv['athlete-name'],
         year: argv.year ? parseInt(argv.year) : null,
         eventId: argv['event-id'],
         fromYear: argv['from-year'] ? parseInt(argv['from-year']) : null,
@@ -246,6 +256,9 @@ function getEventsToProcess(args) {
 
         log(`Single event mode: event_id=${args.eventId}, year=${args.year}`, 'INFO');
 
+        if (args.date && args.url) {
+            return [{ event_id: args.eventId, year: args.year, date: args.date, event_name: 'Event ' + args.eventId }];
+        }
         const allEvents = loadEventsFromFile(args.year);
         const event = allEvents.find(e => e.event_id === args.eventId);
 
@@ -493,6 +506,10 @@ async function main() {
 
         // Prepare options to pass through
         const importOptions = {
+            dryRun: args.dryRun,
+            force: args.force,
+            athleteName: args.athleteName,
+            date: args.date,
             limit: args.limit || null,
             url: args.url || null
         };
@@ -506,9 +523,7 @@ async function main() {
 
             if (result.success) {
                 results.events_successful += 1;
-                if (result.summary?.importStats?.resultCount) {
-                    results.total_results_imported += result.summary.importStats.resultCount;
-                }
+                results.total_results_imported += result.summary?.importStats?.total?.successful || 0;
                 // Collect affected lifters for YTD backfill
                 if (result.summary?.affectedLifters && result.summary.affectedLifters.length > 0) {
                     allAffectedLifters.push(...result.summary.affectedLifters);
@@ -531,7 +546,7 @@ async function main() {
         }
 
         // Perform YTD backfill if requested and events were successful
-        if (!args.skipYTDBackfill && allAffectedLifters.length > 0) {
+        if (!args.dryRun && !args.skipYTDBackfill && allAffectedLifters.length > 0) {
             try {
                 const backfillResult = await performYTDBackfill(allAffectedLifters);
                 results.ytd_backfill = backfillResult;
@@ -624,6 +639,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+    parseArguments,
     verifyDatabaseConnection,
     loadEventsFromFile,
     getEventsToProcess,

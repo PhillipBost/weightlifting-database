@@ -129,3 +129,9 @@ Every cross-federation link must adhere to universal demographic anchoring `(gen
    - All entity names, acronyms, and historical aliases must strictly reflect verified primary-source governing documents (constitutions, official directories, statutes).
    - Real-world acronym collisions (e.g., Arabic Weightlifting Federation `AWF` vs. Asian Weightlifting Federation `AWF` vs. Australian Weightlifting Federation `AWF`) are genuine domain realities that must be handled structurally (via `public.federation_localizations`, nullable `short_code`, and disambiguation ranking), never obscured by fabricated labels.
 
+## International Weightlifting Federation (IWF) archive coverage
+
+The service-role view `public.iwf_archive_coverage` joins canonical meet dates and actual lift evidence to the most recent comparable import snapshot. The function `public.get_latest_imported_iwf_competition()` orders qualifying meets by competition date independently of job history.
+
+The existing administrative worker runs `iwf_results_discovery` against official result listings and download categories. It reads archive coverage and returns competition findings through the existing job summary. Only a separate successful live import can append a verified fingerprint to `public.iwf_result_source_snapshots`. See the [integration contract](docs/IWF_RESULTS_DISCOVERY.md).
+
