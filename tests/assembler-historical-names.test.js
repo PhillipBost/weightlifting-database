@@ -1,5 +1,6 @@
 const {
     parseResultDateToIso,
+    resolveClusterNamePolicy,
     buildHistoricalNamesByShard
 } = require('../scripts/production/assembler');
 
@@ -323,6 +324,137 @@ describe('assembler historical_names chronological sorting & federation attribut
                 }
             ]);
             expect(byShard.owlcms.some(e => e.name === 'Aizen-Alexandre Villeneuve')).toBe(false);
+        });
+
+        test('Thierry Gauthier (#3518) / Thierry Gauhtier (#2925): SUPPRESS_TYPO sets canonical display name and excludes misspelled peer from historical_names', () => {
+            const aliasPolicies = [
+                {
+                    alias_id: 'alias-3518-2925',
+                    canonical_display_name: 'Thierry Gauthier',
+                    suppress_alternate_name: true,
+                    updated_at: '2026-12-15T22:00:00Z',
+                    federations: ['owlcms'],
+                    endpoint_names: ['Thierry Gauhtier', 'Thierry Gauthier']
+                }
+            ];
+
+            const policy = resolveClusterNamePolicy({ aliasPolicies });
+            expect(policy.canonicalDisplayName).toBe('Thierry Gauthier');
+            expect(policy.canonicalScope).toBe('owlcms');
+            expect(policy.suppressedAlternateNorms.has('thierry gauhtier')).toBe(true);
+            expect(policy.suppressedAlternateNorms.has('thierry gauthier')).toBe(false);
+
+            const byShard = buildHistoricalNamesByShard({
+                owlcmsAthleteName: 'Thierry Gauhtier', // Lower ID (#2925) selected by ORDER BY id ASC
+                owlcmsResults: [
+                    { lifter_name: 'Thierry Gauhtier', date: '2024-06-01' },
+                    { lifter_name: 'Thierry Gauthier', date: '2023-05-10' }
+                ],
+                owlcmsClusterNames: ['Thierry Gauhtier', 'Thierry Gauthier'],
+                aliasPolicies
+            });
+
+            expect(byShard.owlcms).toEqual([]);
+        });
+
+        test('SHOW_ALTERNATE on athlete_aliases overrides primary display name while preserving legitimate alternate spelling in historical_names', () => {
+            const aliasPolicies = [
+                {
+                    alias_id: 'alias-show-alt',
+                    canonical_display_name: 'Thierry Gauthier',
+                    suppress_alternate_name: false,
+                    updated_at: '2026-12-15T22:00:00Z',
+                    federations: ['owlcms'],
+                    endpoint_names: ['Thierry Gauthier-Tremblay', 'Thierry Gauthier']
+                }
+            ];
+
+            const byShard = buildHistoricalNamesByShard({
+                owlcmsAthleteName: 'Thierry Gauthier-Tremblay',
+                owlcmsResults: [
+                    { lifter_name: 'Thierry Gauthier-Tremblay', date: '2024-06-01' },
+                    { lifter_name: 'Thierry Gauthier', date: '2023-05-10' }
+                ],
+                owlcmsClusterNames: ['Thierry Gauthier-Tremblay', 'Thierry Gauthier'],
+                aliasPolicies
+            });
+
+            expect(byShard.owlcms).toEqual([
+                {
+                    name: 'Thierry Gauthier-Tremblay',
+                    source: 'owlcms',
+                    kind: 'federation_name',
+                    start_year: 2024,
+                    end_year: 2024,
+                    first_seen: '2024-06-01',
+                    last_seen: '2024-06-01',
+                    meet_count: 1
+                }
+            ]);
+        });
+
+        test('Standalone OWLCMS & IWF data_hygiene_typo reviews survive re-scrape/re-upload and suppress the misspelled original name', () => {
+            const iwfReviews = [
+                {
+                    category: 'data_hygiene_typo',
+                    status: 'RESOLVED',
+                    primary_entity_type: 'iwf_lifters',
+                    resolution_action: 'APPROVE_CORRECTION',
+                    canonical_display_name: 'SMITH John',
+                    original_name: 'SMTIH John',
+                    suppress_original_name: true,
+                    suppressed_names: ['SMTIH John'],
+                    resolved_at: '2026-12-15T22:10:00Z'
+                }
+            ];
+
+            const policy = resolveClusterNamePolicy({ nameChangeReviews: iwfReviews });
+            expect(policy.canonicalDisplayName).toBe('SMITH John');
+            expect(policy.canonicalScope).toBe('iwf');
+            expect(policy.suppressedAlternateNorms.has('smtih john')).toBe(true);
+
+            // Simulate re-scrape where iwf_lifters.athlete_name and iwf_meet_results.lifter_name still carry the typo
+            const byShard = buildHistoricalNamesByShard({
+                iwfAthleteName: 'SMTIH John',
+                iwfResults: [
+                    { lifter_name: 'SMTIH John', date: 'Jul 12, 2025' }
+                ],
+                nameChangeReviews: iwfReviews
+            });
+
+            expect(byShard.iwf).toEqual([]);
+        });
+
+        test('More recent data_hygiene_typo resolution takes precedence over an older athlete_aliases canonical_display_name and never self-suppresses', () => {
+            const policy = resolveClusterNamePolicy({
+                aliasPolicies: [
+                    {
+                        alias_id: 'alias-older',
+                        canonical_display_name: 'Thierry Gauhtier',
+                        suppress_alternate_name: true,
+                        updated_at: '2026-12-10T10:00:00Z',
+                        federations: ['owlcms'],
+                        endpoint_names: ['Thierry Gauhtier', 'Thierry Gauthier']
+                    }
+                ],
+                nameChangeReviews: [
+                    {
+                        category: 'data_hygiene_typo',
+                        status: 'RESOLVED',
+                        primary_entity_type: 'owlcms_lifters',
+                        resolution_action: 'APPROVE_CORRECTION',
+                        canonical_display_name: 'Thierry Gauthier',
+                        original_name: 'Thierry Gauhtier',
+                        suppress_original_name: true,
+                        suppressed_names: ['Thierry Gauhtier'],
+                        resolved_at: '2026-12-15T22:15:00Z'
+                    }
+                ]
+            });
+
+            expect(policy.canonicalDisplayName).toBe('Thierry Gauthier');
+            expect(policy.suppressedAlternateNorms.has('thierry gauhtier')).toBe(true);
+            expect(policy.suppressedAlternateNorms.has('thierry gauthier')).toBe(false);
         });
     });
 });

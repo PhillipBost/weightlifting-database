@@ -512,6 +512,98 @@ function summarizeFederationNames(source, results, canonicalName, options = {}) 
 }
 
 /**
+ * Resolve cluster-level canonical display name and suppressed alternate spellings
+ * from public.athlete_aliases policies and resolved public.admin_review_queue
+ * data_hygiene_typo entries. Most recent administrator decision wins.
+ */
+function resolveClusterNamePolicy({
+    aliasPolicies = [],
+    nameChangeReviews = []
+} = {}) {
+    const candidates = [];
+
+    for (const p of (Array.isArray(aliasPolicies) ? aliasPolicies : [])) {
+        if (!p || typeof p !== 'object') continue;
+        const name = (p.canonical_display_name || '').trim();
+        if (!name) continue;
+        const tsRaw = Date.parse(p.updated_at || p.created_at || '');
+        const ts = Number.isNaN(tsRaw) ? 0 : tsRaw;
+        const feds = Array.isArray(p.federations) ? p.federations : [];
+        candidates.push({
+            name,
+            ts,
+            scope: feds.length === 1 ? feds[0] : 'cluster'
+        });
+    }
+
+    for (const rev of (Array.isArray(nameChangeReviews) ? nameChangeReviews : [])) {
+        if (!rev || typeof rev !== 'object') continue;
+        if (rev.category !== 'data_hygiene_typo') continue;
+        if (rev.resolution_action === 'VERIFY_NO_CHANGE') continue;
+        const name = (rev.canonical_display_name || '').trim();
+        if (!name) continue;
+        const tsRaw = Date.parse(rev.resolved_at || '');
+        const ts = Number.isNaN(tsRaw) ? 0 : tsRaw;
+        const scope = rev.primary_entity_type === 'owlcms_lifters'
+            ? 'owlcms'
+            : (rev.primary_entity_type === 'iwf_lifters' ? 'iwf' : 'cluster');
+        candidates.push({ name, ts, scope });
+    }
+
+    let winningCandidate = null;
+    for (const c of candidates) {
+        if (!winningCandidate || c.ts > winningCandidate.ts) {
+            winningCandidate = c;
+        }
+    }
+
+    const canonicalDisplayName = winningCandidate ? winningCandidate.name : null;
+    const canonicalScope = winningCandidate ? winningCandidate.scope : null;
+    const canonicalNorm = normalizeName(canonicalDisplayName);
+
+    const suppressedAlternateNorms = new Set();
+
+    for (const p of (Array.isArray(aliasPolicies) ? aliasPolicies : [])) {
+        if (!p || typeof p !== 'object') continue;
+        const isSuppressed = p.suppress_alternate_name === true || p.suppress_alternate_name === 'true';
+        if (!isSuppressed) continue;
+        const edgeCanonicalNorm = normalizeName(p.canonical_display_name || canonicalDisplayName);
+        for (const epName of (Array.isArray(p.endpoint_names) ? p.endpoint_names : [])) {
+            const norm = normalizeName(epName);
+            if (norm && (!edgeCanonicalNorm || norm !== edgeCanonicalNorm)) {
+                suppressedAlternateNorms.add(norm);
+            }
+        }
+    }
+
+    for (const rev of (Array.isArray(nameChangeReviews) ? nameChangeReviews : [])) {
+        if (!rev || typeof rev !== 'object') continue;
+        if (rev.category !== 'data_hygiene_typo') continue;
+        if (rev.resolution_action === 'VERIFY_NO_CHANGE') continue;
+        const suppressOrig = rev.suppress_original_name === true || rev.suppress_original_name === 'true';
+        if (!suppressOrig) continue;
+        const toSuppress = [
+            rev.original_name,
+            ...(Array.isArray(rev.suppressed_names) ? rev.suppressed_names : [])
+        ];
+        for (const raw of toSuppress) {
+            const norm = normalizeName(raw);
+            if (norm) suppressedAlternateNorms.add(norm);
+        }
+    }
+
+    if (canonicalNorm) {
+        suppressedAlternateNorms.delete(canonicalNorm);
+    }
+
+    return {
+        canonicalDisplayName,
+        canonicalScope,
+        suppressedAlternateNorms
+    };
+}
+
+/**
  * Compute per-shard historical_names arrays with explicit `source` ('usaw' | 'iwf' | 'owlcms')
  * and `kind` ('former' | 'federation_name'), normalized ISO YYYY-MM-DD bounds, and zero
  * self-referential primary names.
@@ -524,12 +616,19 @@ function buildHistoricalNamesByShard({
     iwfResults = [],
     owlcmsResults = [],
     owlcmsClusterNames = [],
-    nameChangeReviews = []
+    nameChangeReviews = [],
+    aliasPolicies = []
 } = {}) {
     const cleanUsawName = (usawAthleteName || '').trim() || null;
     const cleanUsawNorm = normalizeName(cleanUsawName);
 
-    const suppressedUsawFormerNorms = new Set();
+    const {
+        canonicalDisplayName,
+        canonicalScope,
+        suppressedAlternateNorms
+    } = resolveClusterNamePolicy({ aliasPolicies, nameChangeReviews });
+
+    const suppressedUsawFormerNorms = new Set(suppressedAlternateNorms);
     const approvedUsawFormerReviews = [];
 
     for (const rev of (Array.isArray(nameChangeReviews) ? nameChangeReviews : [])) {
@@ -550,37 +649,59 @@ function buildHistoricalNamesByShard({
 
     const latestIwfLifterName = (Array.isArray(iwfResults) ? iwfResults : [])
         .find(r => r?.lifter_name && String(r.lifter_name).trim())?.lifter_name?.trim() || null;
-    const canonicalIwfName = latestIwfLifterName || (iwfAthleteName || '').trim() || null;
+    const rawCanonicalIwfName = latestIwfLifterName || (iwfAthleteName || '').trim() || null;
+    const canonicalIwfName = (
+        canonicalDisplayName &&
+        (canonicalScope === 'iwf' || (rawCanonicalIwfName && suppressedAlternateNorms.has(normalizeName(rawCanonicalIwfName))))
+    ) ? canonicalDisplayName : rawCanonicalIwfName;
 
     const latestOwlcmsLifterName = (Array.isArray(owlcmsResults) ? owlcmsResults : [])
         .find(r => r?.lifter_name && String(r.lifter_name).trim())?.lifter_name?.trim() || null;
-    const canonicalOwlcmsName = (owlcmsAthleteName || '').trim() || latestOwlcmsLifterName || null;
+    const rawCanonicalOwlcmsName = (owlcmsAthleteName || '').trim() || latestOwlcmsLifterName || null;
+    const canonicalOwlcmsName = (
+        canonicalDisplayName &&
+        (canonicalScope === 'owlcms' || (rawCanonicalOwlcmsName && suppressedAlternateNorms.has(normalizeName(rawCanonicalOwlcmsName))))
+    ) ? canonicalDisplayName : rawCanonicalOwlcmsName;
 
     const summaries = {
         usaw: summarizeFederationNames('usaw', usawResults, cleanUsawName, {
             suppressedFormerNorms: suppressedUsawFormerNorms,
             approvedFormerReviews: approvedUsawFormerReviews
         }),
-        iwf: summarizeFederationNames('iwf', iwfResults, canonicalIwfName),
+        iwf: summarizeFederationNames('iwf', iwfResults, canonicalIwfName, {
+            suppressedFormerNorms: suppressedAlternateNorms
+        }),
         owlcms: summarizeFederationNames('owlcms', owlcmsResults, canonicalOwlcmsName, {
             skipMinorTypoFold: true,
             alternateKind: 'federation_name',
-            clusterNames: owlcmsClusterNames
+            clusterNames: owlcmsClusterNames,
+            suppressedFormerNorms: suppressedAlternateNorms
         })
     };
 
-    const fallbackPrimaryName = cleanUsawName || canonicalIwfName || canonicalOwlcmsName || null;
+    const fallbackPrimaryName = canonicalDisplayName || cleanUsawName || canonicalIwfName || canonicalOwlcmsName || null;
     const federationOrder = ['usaw', 'iwf', 'owlcms'];
 
     const buildForSource = (shardSource) => {
-        const primaryName = summaries[shardSource]?.canonicalName || fallbackPrimaryName;
+        const primaryName = canonicalDisplayName || summaries[shardSource]?.canonicalName || fallbackPrimaryName;
         const primaryNorm = normalizeName(primaryName);
         const entries = [];
+        const seenNorms = new Set();
 
-        // 1. Same-federation former names
+        const pushIfAllowed = (entry) => {
+            if (!entry || !entry.name) return;
+            const norm = normalizeName(entry.name);
+            if (!norm || norm === primaryNorm || suppressedAlternateNorms.has(norm) || seenNorms.has(norm)) return;
+            seenNorms.add(norm);
+            entries.push(entry);
+        };
+
+        // 1. Same-federation canonical (when different from cluster canonicalDisplayName) and former names
+        if (canonicalDisplayName && summaries[shardSource]?.canonicalEntry) {
+            pushIfAllowed(summaries[shardSource].canonicalEntry);
+        }
         for (const former of (summaries[shardSource]?.formerEntries || [])) {
-            if (normalizeName(former.name) === primaryNorm) continue;
-            entries.push(former);
+            pushIfAllowed(former);
         }
 
         // 2. Linked federations' canonical names (federation_name) and former names
@@ -590,16 +711,11 @@ function buildHistoricalNamesByShard({
             if (!summary) continue;
 
             if (summary.canonicalEntry) {
-                const fedNorm = normalizeName(summary.canonicalEntry.name);
-                // Ignore case-only / whitespace-only differences against the shard's primary display name
-                if (fedNorm && fedNorm !== primaryNorm) {
-                    entries.push(summary.canonicalEntry);
-                }
+                pushIfAllowed(summary.canonicalEntry);
             }
 
             for (const former of summary.formerEntries) {
-                if (normalizeName(former.name) === primaryNorm) continue;
-                entries.push(former);
+                pushIfAllowed(former);
             }
         }
 
@@ -1483,23 +1599,94 @@ async function generateAthlete(params, externalClient = null) {
                     jsonb_build_object(
                         'category', arq.category,
                         'status', arq.status,
+                        'primary_entity_type', arq.primary_entity_type,
                         'display_former_name', arq.evidence->'display_former_name',
                         'primary_name', arq.evidence->>'primary_name',
                         'candidate_name', arq.evidence->>'candidate_name',
                         'former_name', arq.evidence->'timeline'->>'former_name',
                         'former_start_year', arq.evidence->'timeline'->'former_start_year',
                         'former_end_year', arq.evidence->'timeline'->'former_end_year',
-                        'former_meet_count', arq.evidence->'timeline'->'former_meet_count'
-                    )
+                        'former_meet_count', arq.evidence->'timeline'->'former_meet_count',
+                        'resolution_action', arq.evidence->'name_typo_resolution'->>'action',
+                        'canonical_display_name', arq.evidence->'name_typo_resolution'->>'canonical_display_name',
+                        'original_name', arq.evidence->'name_typo_resolution'->>'original_name',
+                        'suppress_original_name', arq.evidence->'name_typo_resolution'->'suppress_original_name',
+                        'suppressed_names', arq.evidence->'name_typo_resolution'->'suppressed_names',
+                        'resolved_at', COALESCE(arq.evidence->'name_typo_resolution'->>'resolved_at', arq.resolved_at::text)
+                    ) ORDER BY arq.resolved_at DESC NULLS LAST, arq.id DESC
                 ) as reviews
                 FROM public.admin_review_queue arq
-                WHERE EXISTS (SELECT 1 FROM all_usaw_internal_ids)
-                  AND arq.category IN ('name_change_merge', 'data_hygiene_typo', 'duplicate_profile')
+                WHERE arq.category IN ('name_change_merge', 'data_hygiene_typo', 'duplicate_profile')
                   AND arq.status IN ('APPROVED', 'RESOLVED')
                   AND (
-                      arq.primary_entity_id IN (SELECT id FROM all_usaw_internal_ids)
-                      OR arq.candidate_entity_id IN (SELECT id FROM all_usaw_internal_ids)
+                      (
+                          (arq.primary_entity_type = 'usaw_lifters' OR arq.primary_entity_type IS NULL)
+                          AND (
+                              arq.primary_entity_id IN (SELECT id FROM all_usaw_internal_ids)
+                              OR arq.candidate_entity_id IN (SELECT id FROM all_usaw_internal_ids)
+                          )
+                      )
+                      OR (
+                          arq.category = 'data_hygiene_typo'
+                          AND arq.primary_entity_type = 'iwf_lifters'
+                          AND arq.primary_entity_id IN (SELECT id FROM all_iwf_db_ids)
+                      )
+                      OR (
+                          arq.category = 'data_hygiene_typo'
+                          AND arq.primary_entity_type = 'owlcms_lifters'
+                          AND arq.primary_entity_id IN (SELECT id FROM all_owlcms_internal_ids)
+                      )
                   )
+            ),
+            cluster_alias_policies AS (
+                SELECT COALESCE(
+                    jsonb_agg(
+                        jsonb_build_object(
+                            'alias_id', aa.id,
+                            'canonical_display_name', aa.canonical_display_name,
+                            'suppress_alternate_name', COALESCE(aa.suppress_alternate_name, false),
+                            'updated_at', aa.updated_at,
+                            'created_at', aa.created_at,
+                            'federations', (
+                                SELECT COALESCE(jsonb_agg(DISTINCT f.fed), '[]'::jsonb)
+                                FROM (VALUES
+                                    (CASE WHEN aa.usaw_lifter_id IS NOT NULL THEN 'usaw' END),
+                                    (CASE WHEN aa.iwf_db_lifter_id IS NOT NULL OR aa.iwf_db_lifter_id_2 IS NOT NULL THEN 'iwf' END),
+                                    (CASE WHEN aa.owlcms_lifter_id IS NOT NULL OR aa.owlcms_lifter_id_2 IS NOT NULL THEN 'owlcms' END)
+                                ) AS f(fed)
+                                WHERE f.fed IS NOT NULL
+                            ),
+                            'endpoint_names', (
+                                SELECT COALESCE(jsonb_agg(v.name) FILTER (WHERE v.name IS NOT NULL AND btrim(v.name) <> ''), '[]'::jsonb)
+                                FROM (VALUES
+                                    (ul_e.athlete_name),
+                                    (il1_e.athlete_name),
+                                    (il2_e.athlete_name),
+                                    (ol1_e.athlete_name),
+                                    (ol2_e.athlete_name)
+                                ) AS v(name)
+                            )
+                        ) ORDER BY aa.updated_at DESC NULLS LAST, aa.created_at DESC NULLS LAST, aa.id ASC
+                    ),
+                    '[]'::jsonb
+                ) AS policies
+                FROM public.athlete_aliases aa
+                LEFT JOIN public.usaw_lifters ul_e ON ul_e.lifter_id = aa.usaw_lifter_id
+                LEFT JOIN public.iwf_lifters il1_e ON il1_e.db_lifter_id = aa.iwf_db_lifter_id
+                LEFT JOIN public.iwf_lifters il2_e ON il2_e.db_lifter_id = aa.iwf_db_lifter_id_2
+                LEFT JOIN public.owlcms_lifters ol1_e ON ol1_e.lifter_id = aa.owlcms_lifter_id
+                LEFT JOIN public.owlcms_lifters ol2_e ON ol2_e.lifter_id = aa.owlcms_lifter_id_2
+                WHERE (
+                    aa.usaw_lifter_id IN (SELECT id FROM all_usaw_internal_ids)
+                    OR aa.iwf_db_lifter_id IN (SELECT id FROM all_iwf_db_ids)
+                    OR aa.iwf_db_lifter_id_2 IN (SELECT id FROM all_iwf_db_ids)
+                    OR aa.owlcms_lifter_id IN (SELECT id FROM all_owlcms_internal_ids)
+                    OR aa.owlcms_lifter_id_2 IN (SELECT id FROM all_owlcms_internal_ids)
+                )
+                AND (
+                    NULLIF(btrim(COALESCE(aa.canonical_display_name, '')), '') IS NOT NULL
+                    OR COALESCE(aa.suppress_alternate_name, false) = true
+                )
             ),
             owlcms_memberships_agg AS (
                 SELECT jsonb_agg(
@@ -1601,6 +1788,7 @@ async function generateAthlete(params, externalClient = null) {
                 ) as has_manual_usaw_merge,
                 COALESCE(urn.rankings, '[]'::jsonb) as usaw_rankings,
                 COALESCE(ncr.reviews, '[]'::jsonb) as name_change_reviews,
+                COALESCE(cap.policies, '[]'::jsonb) as alias_policies,
                 idc.ids as shard_ids
             FROM (SELECT 1) dummy
             LEFT JOIN usaw_lifters ul ON ul.lifter_id = (SELECT id FROM all_usaw_internal_ids LIMIT 1)
@@ -1614,6 +1802,7 @@ async function generateAthlete(params, externalClient = null) {
             LEFT JOIN usaw_profiles_agg upa ON true
             LEFT JOIN usaw_rankings_agg urn ON true
             LEFT JOIN name_change_reviews_agg ncr ON true
+            LEFT JOIN cluster_alias_policies cap ON true
             LEFT JOIN id_collector idc ON true;
         `;
 
@@ -1744,19 +1933,39 @@ async function generateAthlete(params, externalClient = null) {
             ...usawExternalLinks
         ].filter(Boolean);
 
+        const aliasPolicies = Array.isArray(row.alias_policies) ? row.alias_policies : [];
+        const nameChangeReviews = Array.isArray(row.name_change_reviews) ? row.name_change_reviews : [];
+        const {
+            canonicalDisplayName,
+            canonicalScope,
+            suppressedAlternateNorms
+        } = resolveClusterNamePolicy({ aliasPolicies, nameChangeReviews });
+
         const latestIwfLifterName = iwfRes.find(r => r.lifter_name && r.lifter_name.trim())?.lifter_name?.trim() || null;
-        const canonicalIwfName = latestIwfLifterName || row.iwf_athlete_name;
-        const athleteName = row.usaw_athlete_name || canonicalIwfName || row.owlcms_athlete_name;
+        const rawCanonicalIwfName = latestIwfLifterName || row.iwf_athlete_name;
+        const canonicalIwfName = (
+            canonicalDisplayName &&
+            (canonicalScope === 'iwf' || (rawCanonicalIwfName && suppressedAlternateNorms.has(normalizeName(rawCanonicalIwfName))))
+        ) ? canonicalDisplayName : rawCanonicalIwfName;
+
+        const rawCanonicalOwlcmsName = row.owlcms_athlete_name;
+        const canonicalOwlcmsName = (
+            canonicalDisplayName &&
+            (canonicalScope === 'owlcms' || (rawCanonicalOwlcmsName && suppressedAlternateNorms.has(normalizeName(rawCanonicalOwlcmsName))))
+        ) ? canonicalDisplayName : rawCanonicalOwlcmsName;
+
+        const athleteName = canonicalDisplayName || row.usaw_athlete_name || canonicalIwfName || canonicalOwlcmsName;
 
         const historicalNamesByShard = buildHistoricalNamesByShard({
             usawAthleteName: row.usaw_athlete_name,
-            iwfAthleteName: canonicalIwfName,
-            owlcmsAthleteName: row.owlcms_athlete_name,
+            iwfAthleteName: rawCanonicalIwfName,
+            owlcmsAthleteName: rawCanonicalOwlcmsName,
             usawResults: usawRes,
             iwfResults: iwfRes,
             owlcmsResults: owlcmsRes,
             owlcmsClusterNames: row.owlcms_cluster_names || [],
-            nameChangeReviews: row.name_change_reviews || []
+            nameChangeReviews,
+            aliasPolicies
         });
         const defaultShardType = row.usaw_athlete_name ? 'usaw' : (canonicalIwfName ? 'iwf' : 'owlcms');
         const historicalNames = historicalNamesByShard[defaultShardType] || [];
@@ -1775,7 +1984,7 @@ async function generateAthlete(params, externalClient = null) {
             memberships: Array.isArray(row.owlcms_memberships) ? row.owlcms_memberships : [],
             usaw_athlete_name: row.usaw_athlete_name,
             iwf_athlete_name: canonicalIwfName,
-            owlcms_athlete_name: row.owlcms_athlete_name,
+            owlcms_athlete_name: canonicalOwlcmsName,
             athlete_name: athleteName,
             birthYear,
             country_code: countryCode,
@@ -2397,6 +2606,7 @@ module.exports = {
     buildUsawExternalLinks,
     detectAndStageShardConflicts,
     parseResultDateToIso,
+    resolveClusterNamePolicy,
     buildHistoricalNamesByShard,
     parseOwlcmsCategory
 };

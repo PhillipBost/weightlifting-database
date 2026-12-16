@@ -614,6 +614,14 @@ shard-queue, and `RESOLVED` review-status migrations. The integration test
 `tests/alias-review-resolution.sql` is owner-run on a disposable database; it
 rolls back table changes but advances database sequences.
 
+### Canonical Display Name Policies & Non-USAW Name Typo Resolution
+
+The owner-run migration `migrations/add_canonical_display_name_and_non_usaw_name_typo_rpc.sql` adds two columns to `public.athlete_aliases`:
+- `canonical_display_name` (`text`, nullable, `CHECK (canonical_display_name IS NULL OR btrim(canonical_display_name) <> '')`): Administrator-selected canonical display name taking precedence over raw cluster endpoint names during static athlete shard compilation (`scripts/production/assembler.js`).
+- `suppress_alternate_name` (`boolean`, `NOT NULL DEFAULT false`): When `true`, non-canonical endpoint spellings on that alias edge are excluded from compiled `historical_names` so clerical typos are not displayed as `"Also competed as ..."`.
+
+It also extends `public.alias_review_snapshot()` to include both fields in `alias_edges` and adds `public.resolve_name_typo_review(p_review_id text, p_action text, p_canonical_display_name text, p_suppress_original_name boolean, p_reason text, p_actor_id uuid)` to transactionally resolve Open Weightlifting Competition Management System (OWLCMS) (`primary_entity_type = 'owlcms_lifters'`) and International Weightlifting Federation (IWF) (`primary_entity_type = 'iwf_lifters'`) `data_hygiene_typo` reviews in `public.admin_review_queue` (standalone or clustered). On `APPROVE_CORRECTION`, the Remote Procedure Call (RPC) synchronizes `canonical_display_name` / `suppress_alternate_name` on connected `public.athlete_aliases` edges, persists `evidence->'name_typo_resolution'`, enqueues all affected entities into `public.athlete_shard_queue`, notifies `athlete_shard_event`, and updates any linked `public.issue_tickets` / `public.issue_ticket_events` rows. Raw source table `athlete_name` values remain untouched so future re-scrapes or re-uploads never revert administrator canonical display name selections.
+
 ### `issue_ticket_events`
 
 Append-only status and audit timeline table supporting reporter tracking timelines and future General Data Protection Regulation (GDPR) compliance logging. Enforces `chk_issue_ticket_events_internal_never_public` (`event_type <> 'internal_note_added' OR is_public = false`).
