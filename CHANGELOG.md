@@ -2,6 +2,13 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Added] - 2026-12-18 (Eastern Standard Time)
+
+- **Open Weightlifting Competition Management System (OWLCMS) Administrative Review Queue, Pure Diff Engine & Atomic Apply/Rollback (`migrations/add_owlcms_review_queue.sql`, `scripts/production/lib/owlcms-review-diff.js`, `tests/owlcms-review-diff.test.js`)**:
+  - Added owner-run Structured Query Language (SQL) migration `migrations/add_owlcms_review_queue.sql` introducing `public.owlcms_meets.revision_version`, service-role-only staging table `public.owlcms_review_requests` (with partial unique index `uq_owlcms_review_pending` preventing redundant pending requests for identical or revised exports), append-only `public.owlcms_review_audit`, and transactional PostgreSQL Remote Procedure Calls (RPCs) `public.apply_owlcms_review_request()`, `public.rollback_owlcms_review_request()`, and `public.reject_owlcms_review_request()` with forward Year-to-Date (YTD) analytics recomputation.
+  - Added pure diff and mutation-builder module `scripts/production/lib/owlcms-review-diff.js` distinguishing metadata backfills, result corrections, added athletes, ambiguous matches, and non-destructive omissions, with `previewDigest` binding.
+  - Added Jest unit tests in `tests/owlcms-review-diff.test.js`.
+
 ## [Added] - 2026-12-16 (Eastern Standard Time)
 
 - Added International Weightlifting Federation (IWF) archive coverage, a latest imported competition function, official publication discovery and source snapshots for revision comparisons. The [frontend contract](docs/IWF_RESULTS_DISCOVERY.md) describes administrative access and incomplete scans.
