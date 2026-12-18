@@ -73,6 +73,15 @@ app.post('/api/upload-owlcms', async (req, res) => {
 
         return res.json(result);
     } catch (err) {
+        if (err && (err.statusCode === 422 || err.code === 'NO_LIFTING_RESULTS')) {
+            console.warn(`[OWLCMS_SERVER] Validation rejected: ${err.message}`);
+            return res.status(err.statusCode || 422).json({
+                success: false,
+                code: err.code || 'VALIDATION_ERROR',
+                error: err.message,
+                validation: err.validation || null
+            });
+        }
         console.error(`[OWLCMS_SERVER] Ingestion error: ${err.message}`);
         return res.status(500).json({
             success: false,

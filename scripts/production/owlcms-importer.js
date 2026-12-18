@@ -433,6 +433,101 @@ function validateOwlcmsV2Payload(data) {
 }
 
 /**
+ * Validate that an OWLCMS export contains actual recorded lifting attempts
+ * rather than a preliminary entry list / weigh-in sheet.
+ *
+ * Works across both modern (CompetitionDataV2 / 2.x) and legacy full-database
+ * OWLCMS JSON formats, which share the 6 signed `*ActualLift` fields:
+ *   - > 0: made lift
+ *   - < 0: missed / failed attempt (bomb-outs still count as recorded attempts)
+ *   - null / undefined / 0: not attempted / passed / withdrawn
+ *
+ * Declaration / entry fields (snatch1Declaration, cleanJerk1Declaration,
+ * entryTotal, qualifyingTotal, bodyWeight, scaleWeight) are intentionally
+ * ignored because they appear on preliminary entry lists before lifting begins.
+ */
+function validateCompetitionResults(athletes) {
+    const list = Array.isArray(athletes) ? athletes : [];
+    let athletesWithAttempts = 0;
+    let athletesWithoutAttempts = 0;
+    let athletesWithMadeLifts = 0;
+    let athletesWithOnlyMisses = 0;
+    let totalRecordedAttempts = 0;
+    let madeAttempts = 0;
+    let failedAttempts = 0;
+
+    for (const ath of list) {
+        if (!ath || typeof ath !== 'object') {
+            athletesWithoutAttempts++;
+            continue;
+        }
+
+        const attempts = [
+            normalizeAttempt(ath.snatch1ActualLift),
+            normalizeAttempt(ath.snatch2ActualLift),
+            normalizeAttempt(ath.snatch3ActualLift),
+            normalizeAttempt(ath.cleanJerk1ActualLift),
+            normalizeAttempt(ath.cleanJerk2ActualLift),
+            normalizeAttempt(ath.cleanJerk3ActualLift)
+        ].filter(v => v !== null);
+
+        let athMade = 0;
+        let athFailed = 0;
+        for (const val of attempts) {
+            if (val > 0) athMade++;
+            else if (val < 0) athFailed++;
+        }
+
+        const hasPositiveSummary =
+            (normalizeNumber(ath.bestSnatch) || 0) > 0 ||
+            (normalizeNumber(ath.bestCleanJerk) || 0) > 0 ||
+            (normalizeNumber(ath.total) || 0) > 0;
+
+        if (attempts.length > 0) {
+            athletesWithAttempts++;
+            totalRecordedAttempts += attempts.length;
+            madeAttempts += athMade;
+            failedAttempts += athFailed;
+            if (athMade > 0) {
+                athletesWithMadeLifts++;
+            } else if (athFailed > 0) {
+                athletesWithOnlyMisses++;
+            }
+        } else if (hasPositiveSummary) {
+            athletesWithAttempts++;
+            athletesWithMadeLifts++;
+        } else {
+            athletesWithoutAttempts++;
+        }
+    }
+
+    const totalAthletes = list.length;
+    const hasResults = athletesWithAttempts > 0;
+    const isPartial = hasResults && athletesWithoutAttempts > 0;
+
+    let rejectionReason = null;
+    if (totalAthletes === 0) {
+        rejectionReason = 'Competition export contains 0 athletes and no lifting results.';
+    } else if (!hasResults) {
+        rejectionReason = `Competition export contains ${totalAthletes} athletes but 0 recorded lifting attempts. This appears to be a preliminary entry list rather than competition results.`;
+    }
+
+    return {
+        has_results: hasResults,
+        is_partial: isPartial,
+        total_athletes: totalAthletes,
+        athletes_with_attempts: athletesWithAttempts,
+        athletes_without_attempts: athletesWithoutAttempts,
+        athletes_with_made_lifts: athletesWithMadeLifts,
+        athletes_with_only_misses: athletesWithOnlyMisses,
+        total_recorded_attempts: totalRecordedAttempts,
+        made_attempts: madeAttempts,
+        failed_attempts: failedAttempts,
+        rejection_reason: rejectionReason
+    };
+}
+
+/**
  * Main ingestion function
  * 
  * @param {Object} data - Parsed OWLCMS v2 JSON
@@ -470,6 +565,17 @@ async function importOwlcmsJson(data, options = {}) {
     const comp = data.competition || {};
     const athletes = data.athletes || data.competitors || [];
     const teams = Array.isArray(data.teams) ? data.teams : [];
+
+    // Validate that actual lifting attempts exist (rejects preliminary entry lists
+    // in both dry runs and live imports before any database writes occur).
+    const resultsValidation = validateCompetitionResults(athletes);
+    if (!resultsValidation.has_results) {
+        const err = new Error(resultsValidation.rejection_reason);
+        err.code = 'NO_LIFTING_RESULTS';
+        err.statusCode = 422;
+        err.validation = resultsValidation;
+        throw err;
+    }
     
     // Build team lookup map (id -> name)
     const teamMap = new Map();
@@ -664,7 +770,8 @@ async function importOwlcmsJson(data, options = {}) {
             },
             meet_teams: meetTeams,
             athletes_found: athletes.length,
-            message: `Validation passed. Dry-run completed: ${athletes.length} athlete records parsed.`
+            validation: resultsValidation,
+            message: `Validation passed. Dry-run completed: ${athletes.length} athlete records parsed (${resultsValidation.athletes_with_attempts} with recorded attempts, ${resultsValidation.total_recorded_attempts} total attempts).`
         };
     }
     
@@ -1059,7 +1166,8 @@ async function importOwlcmsJson(data, options = {}) {
         raw_payload_hash: rawPayloadHash,
         lifters_created: liftersCreated,
         lifters_reused: liftersReused,
-        total_results_imported: resultsInserted
+        total_results_imported: resultsInserted,
+        validation: resultsValidation
     };
 }
 
@@ -1109,6 +1217,7 @@ Example:
 module.exports = {
     importOwlcmsJson,
     validateOwlcmsV2Payload,
+    validateCompetitionResults,
     normalizeDate,
     normalizeTimestamp,
     normalizeAttempt,
