@@ -478,7 +478,7 @@ async function geocodeOwlcmsMeet(location = {}) {
  * @param {string} input - Country code, country name, or delegation string
  * @returns {string|null} - 3-letter IOC code or null
  */
-function normalizeToIocCountryCode(input) {
+function normalizeToIocCountryCode(input, { allowIso2 = true } = {}) {
     if (!input || typeof input !== 'string') {
         return null;
     }
@@ -490,8 +490,8 @@ function normalizeToIocCountryCode(input) {
         return trimmed;
     }
 
-    // ISO-2 to IOC match
-    if (trimmed.length === 2 && ISO2_TO_IOC_MAP[trimmed]) {
+    // ISO-2 to IOC match (disabled for athlete team/club/federation parsing)
+    if (allowIso2 && trimmed.length === 2 && ISO2_TO_IOC_MAP[trimmed]) {
         return ISO2_TO_IOC_MAP[trimmed];
     }
 

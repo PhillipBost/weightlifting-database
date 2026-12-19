@@ -338,21 +338,21 @@ function resolveOwlcmsCountryCode(ath, teamMap) {
     if (ath.federationCodes && typeof ath.federationCodes === 'string') {
         const tokens = ath.federationCodes.split(',').map(t => t.trim()).filter(Boolean);
         for (const tok of tokens) {
-            const ioc = normalizeToIocCountryCode(tok);
+            const ioc = normalizeToIocCountryCode(tok, { allowIso2: false });
             if (ioc) return ioc;
         }
     }
     if (ath.country && typeof ath.country === 'string') {
-        const ioc = normalizeToIocCountryCode(ath.country.trim());
+        const ioc = normalizeToIocCountryCode(ath.country.trim(), { allowIso2: false });
         if (ioc) return ioc;
     }
     if (ath.team !== undefined && teamMap && (teamMap.has(ath.team) || teamMap.has(String(ath.team)))) {
         const teamName = teamMap.get(ath.team) || teamMap.get(String(ath.team));
-        const ioc = normalizeToIocCountryCode(teamName);
+        const ioc = normalizeToIocCountryCode(teamName, { allowIso2: false });
         if (ioc) return ioc;
     }
     if (ath.club && typeof ath.club === 'string') {
-        const ioc = normalizeToIocCountryCode(ath.club);
+        const ioc = normalizeToIocCountryCode(ath.club, { allowIso2: false });
         if (ioc) return ioc;
     }
     return null;
