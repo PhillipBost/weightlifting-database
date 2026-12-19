@@ -4,6 +4,11 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Fixed] - 2026-12-19 (Eastern Standard Time)
 
+- **Grant `service_role` Write Privileges on `public.rejected_athlete_aliases` (`migrations/grant_rejected_athlete_aliases_service_role.sql`)**:
+  - Added owner-run Structured Query Language (SQL) migration granting `SELECT, INSERT, UPDATE, DELETE` on `public.rejected_athlete_aliases` to `service_role` so administrative Application Programming Interface (API) routes using the service-role client (such as `REJECT_BLACKLIST`) can insert and manage rejected pair entries.
+  - Confirmed no sequence grant is required (composite primary key) and Row-Level Security (RLS) remains enabled with `PUBLIC`, `anon`, and `authenticated` revoked.
+  - Updated `SCHEMA.md` privilege documentation.
+
 - **Respect `public.rejected_athlete_aliases` & Preserve `admin_resolution` in Athlete Linking Evaluator (`scripts/production/run-athlete-linking-evaluator.js`)**:
   - Preloaded `public.rejected_athlete_aliases` (`federation_a`, `entity_id_a`, `federation_b`, `entity_id_b`) once per run via `buildRejectedAliasLookup()` and indexed pairs symmetrically in both directions (`A → B` and `B → A`), merging matching rejected target identifiers into `rejectedCandidateIds` before evaluation Steps A–D.
   - Added `mergeEvidenceBreakdown()` and applied it across all three `UPDATE` branches (`MATCHED`, `REVIEW_NEEDED`, `VETTED_ISOLATED`) so `evidence_breakdown.admin_resolution` is preserved in the JavaScript Object Notation Binary (JSONB) column alongside `rejected_candidate_ids` instead of being wiped by wholesale object replacement.
