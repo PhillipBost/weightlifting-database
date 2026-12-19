@@ -255,7 +255,9 @@ async function queryNominatim(query) {
                                 longitude: lon,
                                 display_name: results[0].display_name,
                                 country_code: (addr.country_code || '').toUpperCase(),
-                                country_name: addr.country || ''
+                                country_name: addr.country || '',
+                                subdivision_code: addr['ISO3166-2-lvl4'] || addr['ISO3166-2-lvl3'] || null,
+                                subdivision_name: addr.state || addr.province || addr.region || null
                             });
                         }
                     }
@@ -438,7 +440,9 @@ async function geocodeOwlcmsMeet(location = {}) {
                         provider: 'photon',
                         country_code: fIso2,
                         country_name: fCountry,
-                        ioc_country_code: hostIoc || (fIso2 ? ISO2_TO_IOC_MAP[fIso2] : null)
+                        ioc_country_code: hostIoc || (fIso2 ? ISO2_TO_IOC_MAP[fIso2] : null),
+                        subdivision_code: null,
+                        subdivision_name: f.properties.state || null
                     };
                 }
             }
@@ -461,7 +465,9 @@ async function geocodeOwlcmsMeet(location = {}) {
                     provider: 'nominatim',
                     country_code: nomResult.country_code,
                     country_name: nomResult.country_name,
-                    ioc_country_code: hostIoc || (nomResult.country_code ? ISO2_TO_IOC_MAP[nomResult.country_code] : null)
+                    ioc_country_code: hostIoc || (nomResult.country_code ? ISO2_TO_IOC_MAP[nomResult.country_code] : null),
+                    subdivision_code: nomResult.subdivision_code || null,
+                    subdivision_name: nomResult.subdivision_name || null
                 };
             }
         } catch (err) {
@@ -504,8 +510,89 @@ function normalizeToIocCountryCode(input, { allowIso2 = true } = {}) {
     return null;
 }
 
+/**
+ * Reverse-geocode verified coordinates via OpenStreetMap (OSM) Nominatim
+ * to extract administrative subdivision (ISO 3166-2 code and display name).
+ *
+ * @param {number} latitude
+ * @param {number} longitude
+ * @param {string|null} [expectedIso2] - Optional ISO 3166-1 alpha-2 country code for verification
+ * @returns {Promise<Object|null>}
+ */
+async function reverseGeocodeSubdivision(latitude, longitude, expectedIso2 = null) {
+    if (latitude == null || longitude == null || isNaN(latitude) || isNaN(longitude)) {
+        return null;
+    }
+
+    await throttleNominatim();
+
+    return new Promise((resolve) => {
+        const url = `https://nominatim.openstreetmap.org/reverse?lat=${encodeURIComponent(latitude)}&lon=${encodeURIComponent(longitude)}&format=json&addressdetails=1&zoom=10`;
+
+        const req = https.get(url, {
+            headers: {
+                'User-Agent': USER_AGENT,
+                'Accept': 'application/json'
+            },
+            timeout: 8000
+        }, (res) => {
+            if (res.statusCode !== 200) {
+                console.warn(`[OWLCMS_GEOCODER] Nominatim reverse HTTP ${res.statusCode} for [${latitude}, ${longitude}]`);
+                res.resume();
+                return resolve(null);
+            }
+
+            let body = '';
+            res.on('data', chunk => body += chunk);
+            res.on('end', () => {
+                try {
+                    const result = JSON.parse(body);
+                    const addr = (result && result.address) || {};
+                    const resolvedIso2 = (addr.country_code || '').toUpperCase() || null;
+
+                    if (expectedIso2 && resolvedIso2 && resolvedIso2 !== expectedIso2.toUpperCase()) {
+                        console.warn(`[OWLCMS_GEOCODER] Reverse country mismatch for [${latitude}, ${longitude}]: expected ${expectedIso2}, got ${resolvedIso2}`);
+                        return resolve(null);
+                    }
+
+                    const subdivisionCode = addr['ISO3166-2-lvl4'] || addr['ISO3166-2-lvl3'] || null;
+                    const subdivisionName = addr.state || addr.province || addr.region || null;
+
+                    if (!subdivisionCode && !subdivisionName) {
+                        return resolve(null);
+                    }
+
+                    return resolve({
+                        subdivision_code: subdivisionCode,
+                        subdivision_name: subdivisionName,
+                        country_code: resolvedIso2,
+                        country_name: addr.country || null,
+                        provider: 'nominatim_reverse',
+                        display_name: result.display_name || null
+                    });
+                } catch (parseErr) {
+                    console.warn(`[OWLCMS_GEOCODER] Reverse JSON parse error: ${parseErr.message}`);
+                    resolve(null);
+                }
+            });
+        });
+
+        req.on('error', (err) => {
+            console.warn(`[OWLCMS_GEOCODER] Reverse network error: ${err.message}`);
+            resolve(null);
+        });
+
+        req.on('timeout', () => {
+            req.destroy();
+            console.warn(`[OWLCMS_GEOCODER] Reverse request timeout`);
+            resolve(null);
+        });
+    });
+}
+
 module.exports = {
     geocodeOwlcmsMeet,
+    reverseGeocodeSubdivision,
     queryPhoton,
     queryNominatim,
     extractStreetAddress,

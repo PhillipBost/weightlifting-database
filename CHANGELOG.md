@@ -2,6 +2,14 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Changed] - 2026-12-19 (Eastern Standard Time)
+
+- **Open Weightlifting Competition Management System (OWLCMS) Host Subdivision Fields, Federation Short Codes & Organizational Semantics (`migrations/add_owlcms_host_subdivision_and_short_codes.sql`, `scripts/production/owlcms-geocoder.js`, `scripts/production/owlcms-importer.js`, `scripts/production/backfill-owlcms-host-subdivisions.js`, `OWLCMS_DATA_MODEL.md`)**:
+  - Added owner-run Structured Query Language (SQL) migration `migrations/add_owlcms_host_subdivision_and_short_codes.sql` adding `host_subdivision_code` (International Organization for Standardization (ISO) 3166-2) and `host_subdivision_name` to `public.owlcms_meets`, backfilling `public.federation_registry.short_code` strictly from verified primary entries in `public.federation_localizations` (including `FHQ` for `Fédération d'haltérophilie du Québec`), and remediating historical federation/organizer conflation on Meets 2, 3, 4, and 15.
+  - Updated `scripts/production/owlcms-geocoder.js` to extract administrative subdivision metadata and added `reverseGeocodeSubdivision()` via OpenStreetMap (OSM) Nominatim.
+  - Updated `scripts/production/owlcms-importer.js` to eliminate reciprocal federation/organizer fallbacks and persist verified `host_subdivision_code` / `host_subdivision_name`.
+  - Added conservative historical backfill script `scripts/production/backfill-owlcms-host-subdivisions.js` and documented the finalized frontend field contract in `OWLCMS_DATA_MODEL.md`.
+
 ## [Added] - 2026-12-18 (Eastern Standard Time)
 
 - **Open Weightlifting Competition Management System (OWLCMS) Administrative Review Queue, Pure Diff Engine & Atomic Apply/Rollback (`migrations/add_owlcms_review_queue.sql`, `scripts/production/lib/owlcms-review-diff.js`, `tests/owlcms-review-diff.test.js`)**:

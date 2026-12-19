@@ -237,3 +237,21 @@ function formatAttempt(val) {
    * `totalRank` in `participations` is `0`.
 3. **Accents and Names**:
    * Query matching should use exact casing or `ILIKE`. Never strip accents from `athlete_name`.
+
+---
+
+## 7. Host Geography, Organizational Semantics & Frontend Field Contract
+
+### Organizational Relationship Semantics
+Across both automated imports and uploader submissions:
+* **`owlcms_meets.federation_id`**: Governing national, continental, or international federation (e.g., `Weightlifting Canada Haltérophilie`, `Pan American Weightlifting Federation`).
+* **`owlcms_meets.organizer_federation_id`**: Organizing federation or regional/state/provincial Weightlifting State Organization (WSO) body (e.g., `Fédération d'haltérophilie du Québec`, `Alberta Weightlifting Association`).
+* **`owlcms_meets.organizer`**: Free-text local or event organizer string (e.g., `Club Gros-Bill`). Never cross-populated from `competition.federation`, and `federation_id` never falls back to `competition.competitionOrganizer`.
+
+### Authoritative Frontend Field Contract
+* **Host Geography**: `host_country_code` (3-letter International Olympic Committee (IOC) code), `country`, `host_subdivision_code` (International Organization for Standardization (ISO) 3166-2, e.g., `CA-QC`), `host_subdivision_name` (e.g., `Québec`), `city`, `venue`, `latitude`, `longitude`. Render `null` as unknown/omitted; do not infer provinces from strings.
+* **National Federation**: Resolve from `[federation_id, organizer_federation_id]` where `level = 'national'`; if only a `regional_state_wso` federation is linked, resolve its parent via `parent_federation_id` / `federation_affiliations`.
+* **Regional / Provincial Organization**: Resolve from `[federation_id, organizer_federation_id]` where `level = 'regional_state_wso'`. Display `short_code` when present (e.g., `FHQ`), otherwise `canonical_name`. If neither linked federation is `regional_state_wso`, display none.
+* **Local / Event Organizer**: Display `organizer` text when distinct from the resolved federation canonical names.
+* **Competition Scope**: `competition_scope` (treat `'unknown'` as unspecified).
+* **Distinct Statistics**: Distinct `owlcms_meet_results.lifter_id` (athletes), distinct `owlcms_meet_results.category` or `participations[].categoryCode` (categories), and total `participations` array length (participation entries).

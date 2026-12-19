@@ -600,17 +600,18 @@ async function importOwlcmsJson(data, options = {}) {
     const venue = comp.competitionSite || null;
     const hostCountryRaw = comp.country || data.country || null;
     const country = hostCountryRaw;
-    const organizer = comp.competitionOrganizer || comp.federation || data.organizer || null;
+    // Preserve organizer and federation independently; never cross-populate via fallback.
+    const organizer = (comp.competitionOrganizer || data.organizer || '').trim() || null;
     const formatVersion = String(data.formatVersion || data.version || '2.0');
 
     // Reference-record and team evidence (deduplicated; see helper docs)
     const recordEvidence = extractRecordEvidence(data);
     const meetTeams = extractMeetTeams(data, athletes);
 
-    // Resolve canonical sanctioning federation via Living Federation Registry.
+    // Resolve canonical governing/sanctioning federation via Living Federation Registry.
     // Skipped in dry-run mode: resolution can auto-discover registry rows and a
-    // dry-run must remain strictly read-only.
-    const rawFed = comp.federation || organizer;
+    // dry-run must remain strictly read-only. Never falls back to organizer.
+    const rawFed = (comp.federation || '').trim() || null;
     let federationId = null;
     let federationMeta = null;
     if (rawFed && !dryRun) {
@@ -714,6 +715,8 @@ async function importOwlcmsJson(data, options = {}) {
         latitude: latitude,
         longitude: longitude,
         host_country_code: hostCountry.adopted_code,
+        host_subdivision_code: (geocodeInfo && geocodeInfo.subdivision_code) || null,
+        host_subdivision_name: (geocodeInfo && geocodeInfo.subdivision_name) || null,
         organizer: organizer,
         organizer_federation_id: organizerCandidate.adopted_id,
         federation_id: federationId,
