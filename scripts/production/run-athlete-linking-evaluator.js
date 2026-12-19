@@ -92,6 +92,37 @@ function shouldSkipBroadBlacklist(task, rejectedCandidateIds) {
     return task.is_blacklisted === true && rejectedCandidateIds.size === 0;
 }
 
+function buildRejectedAliasLookup(rows) {
+    const lookup = new Map();
+    const addEdge = (srcFed, srcId, tgtFed, tgtId) => {
+        if (!srcFed || !tgtFed) return;
+        const sFed = String(srcFed).trim().toUpperCase();
+        const tFed = String(tgtFed).trim().toUpperCase();
+        const sId = parseInt(srcId, 10);
+        const tId = parseInt(tgtId, 10);
+        if (!sFed || !tFed || isNaN(sId) || isNaN(tId)) return;
+        const key = `${sFed}:${sId}:${tFed}`;
+        if (!lookup.has(key)) lookup.set(key, new Set());
+        lookup.get(key).add(tId);
+    };
+    for (const row of rows || []) {
+        addEdge(row.federation_a, row.entity_id_a, row.federation_b, row.entity_id_b);
+        addEdge(row.federation_b, row.entity_id_b, row.federation_a, row.entity_id_a);
+    }
+    return lookup;
+}
+
+function mergeEvidenceBreakdown(existingBreakdown, nextBreakdown, rejectedCandidateIds) {
+    const merged = {
+        ...nextBreakdown,
+        rejected_candidate_ids: Array.from(rejectedCandidateIds)
+    };
+    if (existingBreakdown && typeof existingBreakdown === 'object' && existingBreakdown.admin_resolution !== undefined) {
+        merged.admin_resolution = existingBreakdown.admin_resolution;
+    }
+    return merged;
+}
+
 async function insertAlias(client, payload) {
     const { data, error } = await client.from('athlete_aliases').insert(payload).select('id');
     if (error) {
@@ -594,6 +625,17 @@ async function main() {
         }
     }
 
+    // 3b. Preload canonical bidirectional rejected pairs from public.rejected_athlete_aliases
+    const rejectedAliasRows = await fetchAll(
+        supabase,
+        'rejected_athlete_aliases',
+        'federation_a, entity_id_a, federation_b, entity_id_b'
+    );
+    const rejectedAliasLookup = buildRejectedAliasLookup(rejectedAliasRows);
+    if (isVerbose) {
+        console.log(`Loaded ${rejectedAliasRows.length} rejected pair(s) from public.rejected_athlete_aliases.`);
+    }
+
     // 4. Preload meet_aliases + MANUAL_MEET_MAP if any task involves IWF <-> USAW
     const hasIwfUsawTask = tasks.some(t => {
         const s = fedByUuid.get(t.source_federation_id)?.short_code?.toUpperCase();
@@ -654,6 +696,12 @@ async function main() {
         const rejectedCandidateIds = new Set(
             (task.evidence_breakdown?.rejected_candidate_ids || []).map(id => parseInt(id, 10)).filter(id => !isNaN(id))
         );
+        const canonicalRejectedIds = rejectedAliasLookup.get(`${sCode}:${parseInt(task.source_athlete_id, 10)}:${tCode}`);
+        if (canonicalRejectedIds) {
+            for (const id of canonicalRejectedIds) {
+                rejectedCandidateIds.add(id);
+            }
+        }
 
         // Preserve legacy broad-blacklisted rows that have no per-candidate rejection list
         if (shouldSkipBroadBlacklist(task, rejectedCandidateIds)) {
@@ -968,7 +1016,7 @@ async function main() {
                         target_athlete_id: bestCandidate.id,
                         confidence_score: bestScore,
                         algorithm_version: ALGORITHM_VERSION,
-                        evidence_breakdown: {
+                        evidence_breakdown: mergeEvidenceBreakdown(task.evidence_breakdown, {
                             source: sourceProfile,
                             target: bestCandidate,
                             score: bestScore,
@@ -977,9 +1025,8 @@ async function main() {
                             candidate_count: qualifyingList.length,
                             ...(isIntraMultiDup ? { linked_duplicate_ids: autoLinkCandidates.map(x => x.candidate.id) } : {}),
                             additional_candidates: additionalCandidates,
-                            cohort: cohortKey,
-                            rejected_candidate_ids: Array.from(rejectedCandidateIds)
-                        },
+                            cohort: cohortKey
+                        }, rejectedCandidateIds),
                         evaluated_at: new Date().toISOString()
                     });
                 if (!updated) {
@@ -1022,7 +1069,7 @@ async function main() {
                         target_athlete_id: top.candidate.id,
                         confidence_score: reviewScore,
                         algorithm_version: ALGORITHM_VERSION,
-                        evidence_breakdown: {
+                        evidence_breakdown: mergeEvidenceBreakdown(task.evidence_breakdown, {
                             source: sourceProfile,
                             target: top.candidate,
                             score: reviewScore,
@@ -1030,9 +1077,8 @@ async function main() {
                             match_tier: isMultiCandidateTie ? 'MULTI_CANDIDATE_TIE' : top.result.matchTier,
                             candidate_count: qualifyingList.length,
                             additional_candidates: additionalCandidates,
-                            cohort: cohortKey,
-                            rejected_candidate_ids: Array.from(rejectedCandidateIds)
-                        },
+                            cohort: cohortKey
+                        }, rejectedCandidateIds),
                         evaluated_at: new Date().toISOString()
                     });
                 if (!updated) {
@@ -1083,13 +1129,12 @@ async function main() {
                         status: 'VETTED_ISOLATED',
                         confidence_score: 0,
                         algorithm_version: ALGORITHM_VERSION,
-                        evidence_breakdown: {
+                        evidence_breakdown: mergeEvidenceBreakdown(task.evidence_breakdown, {
                             reason,
                             highest_score: 0,
                             cohort: cohortKey,
-                            candidates_checked: cohortCandidateCount,
-                            rejected_candidate_ids: Array.from(rejectedCandidateIds)
-                        },
+                            candidates_checked: cohortCandidateCount
+                        }, rejectedCandidateIds),
                         evaluated_at: new Date().toISOString()
                     });
                 if (!updated) {
@@ -1136,6 +1181,8 @@ module.exports = {
     handleMissingSourceEvaluation,
     mapRawRowToProfile,
     shouldSkipBroadBlacklist,
+    buildRejectedAliasLookup,
+    mergeEvidenceBreakdown,
     insertAlias,
     updateEvaluationIfUnchanged
 };

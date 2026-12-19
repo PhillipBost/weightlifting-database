@@ -2,6 +2,13 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2026-12-19 (Eastern Standard Time)
+
+- **Respect `public.rejected_athlete_aliases` & Preserve `admin_resolution` in Athlete Linking Evaluator (`scripts/production/run-athlete-linking-evaluator.js`)**:
+  - Preloaded `public.rejected_athlete_aliases` (`federation_a`, `entity_id_a`, `federation_b`, `entity_id_b`) once per run via `buildRejectedAliasLookup()` and indexed pairs symmetrically in both directions (`A → B` and `B → A`), merging matching rejected target identifiers into `rejectedCandidateIds` before evaluation Steps A–D.
+  - Added `mergeEvidenceBreakdown()` and applied it across all three `UPDATE` branches (`MATCHED`, `REVIEW_NEEDED`, `VETTED_ISOLATED`) so `evidence_breakdown.admin_resolution` is preserved in the JavaScript Object Notation Binary (JSONB) column alongside `rejected_candidate_ids` instead of being wiped by wholesale object replacement.
+  - Exported `buildRejectedAliasLookup` and `mergeEvidenceBreakdown`.
+
 ## [Changed] - 2026-12-19 (Eastern Standard Time)
 
 - **Open Weightlifting Competition Management System (OWLCMS) Host Subdivision Fields, Federation Short Codes & Organizational Semantics (`migrations/add_owlcms_host_subdivision_and_short_codes.sql`, `scripts/production/owlcms-geocoder.js`, `scripts/production/owlcms-importer.js`, `scripts/production/backfill-owlcms-host-subdivisions.js`, `OWLCMS_DATA_MODEL.md`)**:
