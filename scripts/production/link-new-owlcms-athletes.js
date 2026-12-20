@@ -694,8 +694,8 @@ async function main() {
                 }
                 const linked = linkedMap.get(oLifter.lifter_id);
                 const res = await generateAthlete({
-                    usaw_id: linked ? linked.usaw_id : null,
-                    iwf_id: linked ? linked.iwf_id : null,
+                    usaw_lifter_id: linked ? linked.usaw_id : null,
+                    iwf_db_lifter_id: linked ? linked.iwf_id : null,
                     owlcms_id: oLifter.lifter_id
                 });
                 if (res.success) {

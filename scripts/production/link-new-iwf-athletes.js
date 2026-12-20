@@ -1181,7 +1181,7 @@ async function run() {
                 try {
                     if (!process.env.DB_HOST && !process.env.DATABASE_URL) break;
                     await generateAthlete({
-                        iwf_id: athlete.iwf_id,
+                        iwf_db_lifter_id: athlete.iwf_id,
                         owlcms_id: athlete.owlcms_id
                     });
                 } catch (shardErr) {

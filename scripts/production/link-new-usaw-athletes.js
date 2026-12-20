@@ -573,7 +573,7 @@ async function run() {
             try {
                 if (!process.env.DB_HOST && !process.env.DATABASE_URL) break;
                 await generateAthlete({
-                    usaw_id: athlete.usaw_id,
+                    usaw_lifter_id: athlete.usaw_id,
                     owlcms_id: athlete.owlcms_id
                 });
             } catch (shardErr) {
