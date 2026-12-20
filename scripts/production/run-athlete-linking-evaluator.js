@@ -72,6 +72,116 @@ async function fetchAll(client, table, select, filterFn) {
     return allData;
 }
 
+function makeNodeKey(fedCode, athleteId) {
+    const fed = String(fedCode || '').trim().toUpperCase();
+    const id = parseInt(athleteId, 10);
+    if (!fed || isNaN(id)) return null;
+    return `${fed}:${id}`;
+}
+
+/**
+ * Disjoint-Set Union (Union-Find) index over pairwise public.athlete_aliases rows.
+ * Enables O(alpha(N)) connected-component lookups without materializing closure edges.
+ */
+function buildAliasComponentIndex(rows) {
+    const parent = new Map();
+
+    const find = (key) => {
+        if (!key) return null;
+        if (!parent.has(key)) {
+            parent.set(key, key);
+            return key;
+        }
+        let root = key;
+        while (parent.get(root) !== root) {
+            root = parent.get(root);
+        }
+        let curr = key;
+        while (curr !== root) {
+            const next = parent.get(curr);
+            parent.set(curr, root);
+            curr = next;
+        }
+        return root;
+    };
+
+    const union = (keyA, keyB) => {
+        const rootA = find(keyA);
+        const rootB = find(keyB);
+        if (!rootA || !rootB || rootA === rootB) return;
+        if (rootA < rootB) parent.set(rootB, rootA);
+        else parent.set(rootA, rootB);
+    };
+
+    const areConnected = (fedA, idA, fedB, idB) => {
+        const keyA = makeNodeKey(fedA, idA);
+        const keyB = makeNodeKey(fedB, idB);
+        if (!keyA || !keyB) return false;
+        if (keyA === keyB) return true;
+        if (!parent.has(keyA) || !parent.has(keyB)) return false;
+        return find(keyA) === find(keyB);
+    };
+
+    const getComponentPeers = (fedCode, athleteId, targetFedCode) => {
+        const srcKey = makeNodeKey(fedCode, athleteId);
+        const tFed = String(targetFedCode || '').trim().toUpperCase();
+        if (!srcKey || !tFed || !parent.has(srcKey)) return [];
+        const srcRoot = find(srcKey);
+        const peers = [];
+        const prefix = `${tFed}:`;
+        for (const key of parent.keys()) {
+            if (!key.startsWith(prefix) || key === srcKey) continue;
+            if (find(key) === srcRoot) {
+                const id = parseInt(key.slice(prefix.length), 10);
+                if (!isNaN(id)) peers.push(id);
+            }
+        }
+        peers.sort((a, b) => a - b);
+        return peers;
+    };
+
+    for (const row of rows || []) {
+        const nodes = [];
+        if (row.usaw_lifter_id) nodes.push(makeNodeKey('USAW', row.usaw_lifter_id));
+        if (row.iwf_db_lifter_id) nodes.push(makeNodeKey('IWF', row.iwf_db_lifter_id));
+        if (row.iwf_db_lifter_id_2) nodes.push(makeNodeKey('IWF', row.iwf_db_lifter_id_2));
+        if (row.owlcms_lifter_id) nodes.push(makeNodeKey('OWLCMS', row.owlcms_lifter_id));
+        if (row.owlcms_lifter_id_2) nodes.push(makeNodeKey('OWLCMS', row.owlcms_lifter_id_2));
+        for (let i = 1; i < nodes.length; i++) {
+            union(nodes[0], nodes[i]);
+        }
+    }
+
+    return { find, union, areConnected, getComponentPeers };
+}
+
+/**
+ * Collapse candidate evaluations belonging to the same connected component in
+ * public.athlete_aliases so a new athlete matching {A, B} (already linked) is
+ * treated as one cluster candidate rather than a competing homonym tie.
+ */
+function dedupeCandidatesByComponent(qualifyingList, targetFedCode, componentIndex) {
+    if (!componentIndex || !Array.isArray(qualifyingList) || qualifyingList.length <= 1) {
+        return qualifyingList || [];
+    }
+    const sorted = [...qualifyingList].sort((a, b) => {
+        if (b.result.score !== a.result.score) return b.result.score - a.result.score;
+        if (a.result.status === 'MATCHED' && b.result.status !== 'MATCHED') return -1;
+        if (b.result.status === 'MATCHED' && a.result.status !== 'MATCHED') return 1;
+        return parseInt(a.candidate.id, 10) - parseInt(b.candidate.id, 10);
+    });
+    const seenRoots = new Set();
+    const collapsed = [];
+    for (const entry of sorted) {
+        const nodeKey = makeNodeKey(targetFedCode, entry.candidate?.id);
+        const root = nodeKey ? componentIndex.find(nodeKey) : null;
+        if (root && seenRoots.has(root)) continue;
+        if (root) seenRoots.add(root);
+        collapsed.push(entry);
+    }
+    return collapsed;
+}
+
 function makeExistingAliasKey(fedA, idA, fedB, idB) {
     const a = parseInt(idA, 10);
     const b = parseInt(idB, 10);
@@ -606,6 +716,7 @@ async function main() {
         'athlete_aliases',
         'usaw_lifter_id, iwf_db_lifter_id, iwf_db_lifter_id_2, owlcms_lifter_id, owlcms_lifter_id_2'
     );
+    const aliasComponents = buildAliasComponentIndex(existingAliasRows);
     const existingAliasesSet = new Set();
     for (const row of existingAliasRows) {
         if (row.iwf_db_lifter_id && row.usaw_lifter_id) {
@@ -713,6 +824,32 @@ async function main() {
 
         if (isVerbose) {
             console.log(`[Task ${task.evaluation_id}] Evaluating Source [${sCode}] ID ${task.source_athlete_id} -> Target [${tCode}]`);
+        }
+
+        // Skip redundant evaluations when source is already transitively linked to a target-federation peer
+        const connectedTargetPeers = aliasComponents.getComponentPeers(sCode, task.source_athlete_id, tCode);
+        if (connectedTargetPeers.length > 0 && (task.status === 'PENDING' || task.status === 'REVIEW_NEEDED')) {
+            const primaryPeerId = connectedTargetPeers[0];
+            console.log(`  🔗 ALREADY CONNECTED: [${sCode}:${task.source_athlete_id}] already shares a connected component with [${tCode}:${primaryPeerId}]${connectedTargetPeers.length > 1 ? ` (+${connectedTargetPeers.length - 1} more)` : ''}; closing redundant ${task.status} evaluation.`);
+            if (!isDryRun) {
+                const updated = await updateEvaluationIfUnchanged(supabase, task, {
+                    status: 'MATCHED',
+                    target_athlete_id: primaryPeerId,
+                    algorithm_version: ALGORITHM_VERSION,
+                    evidence_breakdown: mergeEvidenceBreakdown(task.evidence_breakdown, {
+                        auto_closed_reason: 'same_connected_component',
+                        connected_peer_ids: connectedTargetPeers,
+                        breakdown: [`Source [${sCode}:${task.source_athlete_id}] is already transitively linked to [${tCode}:${primaryPeerId}] in public.athlete_aliases`]
+                    }, rejectedCandidateIds),
+                    evaluated_at: new Date().toISOString()
+                });
+                if (!updated) {
+                    console.warn(`  ⚠️ Evaluation ${task.evaluation_id} changed during processing; preserving its current state.`);
+                    continue;
+                }
+            }
+            matchedCount++;
+            continue;
         }
 
         // Fetch Source Athlete Profile (with strict separation of true deletion vs transient errors)
@@ -911,12 +1048,12 @@ async function main() {
         }
 
         // --- STEP E: Multi-Candidate Tie Guard & Outcome Routing ---
-        const qualifyingList = Array.from(qualifyingById.values()).sort((a, b) => {
-            if (b.result.score !== a.result.score) return b.result.score - a.result.score;
-            if (a.result.status === 'MATCHED' && b.result.status !== 'MATCHED') return -1;
-            if (b.result.status === 'MATCHED' && a.result.status !== 'MATCHED') return 1;
-            return parseInt(a.candidate.id, 10) - parseInt(b.candidate.id, 10);
-        });
+        // Collapse intra-cluster duplicates so matching already-linked {A, B} counts as 1 cluster candidate.
+        const qualifyingList = dedupeCandidatesByComponent(
+            Array.from(qualifyingById.values()),
+            tCode,
+            aliasComponents
+        );
 
         const autoLinkCandidates = qualifyingList.filter(x => x.result.status === 'MATCHED');
 
@@ -1008,6 +1145,10 @@ async function main() {
                         break;
                     }
                     if (tKey) existingAliasesSet.add(tKey);
+                    aliasComponents.union(
+                        makeNodeKey(sCode, sourceProfile.id),
+                        makeNodeKey(tCode, targetCand.id)
+                    );
                 }
                 if (aliasInsertFailed) continue;
 
@@ -1182,6 +1323,8 @@ module.exports = {
     mapRawRowToProfile,
     shouldSkipBroadBlacklist,
     buildRejectedAliasLookup,
+    buildAliasComponentIndex,
+    dedupeCandidatesByComponent,
     mergeEvidenceBreakdown,
     insertAlias,
     updateEvaluationIfUnchanged

@@ -2,7 +2,20 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Added] - 2026-12-19 (Eastern Standard Time)
+
+- **Transitive Connected-Component `CONFIRM_MATCH` Remote Procedure Call (RPC), Evaluator Cluster Suppression & Meet-Shard Transitive Alias Flags (`migrations/add_confirm_athlete_match_rpc.sql`, `scripts/production/run-athlete-linking-evaluator.js`, `scripts/production/assembler.js`, `tests/run-athlete-linking-evaluator-orphans.test.js`)**:
+  - Added owner-run Structured Query Language (SQL) migration `migrations/add_confirm_athlete_match_rpc.sql` providing `public.athlete_alias_component_nodes()` and atomic `public.confirm_athlete_match(p_evaluation_id, p_actor_id, p_notes, p_allow_override_rejected)`. The RPC pre-checks `public.rejected_athlete_aliases` across both clusters before inserting with `manual_override = true` (preventing silent un-rejection), inserts the sparse pairwise edge (`check_alias_type = 2`), closes the target evaluation, reverse `REVIEW_NEEDED` row(s), and any other `REVIEW_NEEDED` row whose endpoints now share the same connected component, and enqueues all cluster nodes in `public.athlete_shard_queue`.
+  - Updated `scripts/production/run-athlete-linking-evaluator.js` with Union-Find connected-component indexing (`buildAliasComponentIndex()`, `dedupeCandidatesByComponent()`) to close redundant already-connected `PENDING`/`REVIEW_NEEDED` evaluations and collapse intra-cluster candidates so matching already-linked `{A, B}` counts as one cluster candidate rather than a competing homonym tie.
+  - Updated `scripts/production/assembler.js` meet-shard query (`has_usaw_alias`, `has_iwf_alias`) to traverse connected components recursively via `WITH RECURSIVE` over `public.athlete_aliases`.
+  - Added unit tests for connected-component resolution and deduplication in `tests/run-athlete-linking-evaluator-orphans.test.js`.
+
 ## [Fixed] - 2026-12-19 (Eastern Standard Time)
+
+- **Allow `VERIFY_NO_CHANGE` on Closed or Missing Linked Issue Tickets in `public.resolve_alias_review` (`migrations/allow_verify_no_change_on_closed_ticket.sql`, `tests/alias-review-resolution.sql`, `SCHEMA.md`)**:
+  - Added owner-run Structured Query Language (SQL) migration `migrations/allow_verify_no_change_on_closed_ticket.sql` introducing `v_ticket_open` in `public.resolve_alias_review()` so `p_action = 'VERIFY_NO_CHANGE'` resolves `PENDING` `public.admin_review_queue` rows even when their linked `public.issue_tickets` / `public.issue_ticket_items` pair is already closed (`resolved` / `verified_no_change`) or missing, skipping ticket updates and `public.issue_ticket_events` inserts while recording `ticket_update_skipped: true` in `evidence->'alias_resolution'`.
+  - Preserved strict open-ticket enforcement for `APPROVE_SEPARATION`.
+  - Added integration test assertions in `tests/alias-review-resolution.sql` (section 15) and updated `SCHEMA.md`.
 
 - **Grant `service_role` Write Privileges on `public.rejected_athlete_aliases` (`migrations/grant_rejected_athlete_aliases_service_role.sql`)**:
   - Added owner-run Structured Query Language (SQL) migration granting `SELECT, INSERT, UPDATE, DELETE` on `public.rejected_athlete_aliases` to `service_role` so administrative Application Programming Interface (API) routes using the service-role client (such as `REJECT_BLACKLIST`) can insert and manage rejected pair entries.

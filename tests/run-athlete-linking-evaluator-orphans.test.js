@@ -2,6 +2,8 @@ const {
     lookupAthleteProfileById,
     handleMissingSourceEvaluation,
     shouldSkipBroadBlacklist,
+    buildAliasComponentIndex,
+    dedupeCandidatesByComponent,
     insertAlias,
     updateEvaluationIfUnchanged
 } = require('../scripts/production/run-athlete-linking-evaluator.js');
@@ -285,6 +287,50 @@ describe('run-athlete-linking-evaluator orphan lookup & pruning safety', () => {
             expect(logger.log).toHaveBeenCalledWith(
                 expect.stringContaining('[DRY RUN] Would prune orphaned evaluation 9001 for missing source athlete [USAW] 51668.')
             );
+        });
+    });
+
+    describe('connected component resolution', () => {
+        test('resolves transitive peers across pairwise edges without closure rows', () => {
+            const index = buildAliasComponentIndex([
+                { owlcms_lifter_id: 10, owlcms_lifter_id_2: 20 },
+                { owlcms_lifter_id: 10, iwf_db_lifter_id: 300 }
+            ]);
+
+            expect(index.areConnected('OWLCMS', 20, 'IWF', 300)).toBe(true);
+            expect(index.areConnected('OWLCMS', 20, 'IWF', 999)).toBe(false);
+            expect(index.getComponentPeers('OWLCMS', 20, 'IWF')).toEqual([300]);
+            expect(index.getComponentPeers('IWF', 300, 'OWLCMS')).toEqual([10, 20]);
+            expect(index.getComponentPeers('OWLCMS', 10, 'OWLCMS')).toEqual([20]);
+        });
+
+        test('updates connected components after union on newly inserted edge', () => {
+            const index = buildAliasComponentIndex([
+                { owlcms_lifter_id: 10, owlcms_lifter_id_2: 20 }
+            ]);
+            expect(index.areConnected('OWLCMS', 20, 'IWF', 300)).toBe(false);
+
+            index.union('OWLCMS:10', 'IWF:300');
+            expect(index.areConnected('OWLCMS', 20, 'IWF', 300)).toBe(true);
+        });
+
+        test('collapses qualifying candidates in the same connected component into one cluster candidate', () => {
+            const index = buildAliasComponentIndex([
+                { owlcms_lifter_id: 10, owlcms_lifter_id_2: 20 }
+            ]);
+            const collapsed = dedupeCandidatesByComponent(
+                [
+                    { candidate: { id: 10 }, result: { score: 80, status: 'MATCHED' } },
+                    { candidate: { id: 20 }, result: { score: 85, status: 'MATCHED' } },
+                    { candidate: { id: 99 }, result: { score: 75, status: 'REVIEW_NEEDED' } }
+                ],
+                'OWLCMS',
+                index
+            );
+
+            expect(collapsed).toHaveLength(2);
+            expect(collapsed[0].candidate.id).toBe(20);
+            expect(collapsed[1].candidate.id).toBe(99);
         });
     });
 });

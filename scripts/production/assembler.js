@@ -2690,7 +2690,47 @@ async function assembleOwlcmsMeetPayload(meetId, client) {
     const [federationDetails, resultsRes] = await Promise.all([
         resolveOwlcmsFederationDetails(m.federation_id, m.start_date, client),
         client.query(
-            `SELECT
+            `WITH RECURSIVE meet_lifters AS (
+                SELECT DISTINCT lifter_id AS seed_lifter_id
+                FROM public.owlcms_meet_results
+                WHERE meet_id = $1 AND lifter_id IS NOT NULL
+             ),
+             connected AS (
+                SELECT ml.seed_lifter_id,
+                       aa.id AS alias_id,
+                       aa.usaw_lifter_id,
+                       aa.iwf_db_lifter_id,
+                       aa.iwf_db_lifter_id_2,
+                       aa.owlcms_lifter_id,
+                       aa.owlcms_lifter_id_2
+                FROM meet_lifters ml
+                JOIN public.athlete_aliases aa
+                  ON aa.owlcms_lifter_id = ml.seed_lifter_id
+                  OR aa.owlcms_lifter_id_2 = ml.seed_lifter_id
+                UNION
+                SELECT c.seed_lifter_id,
+                       aa.id AS alias_id,
+                       aa.usaw_lifter_id,
+                       aa.iwf_db_lifter_id,
+                       aa.iwf_db_lifter_id_2,
+                       aa.owlcms_lifter_id,
+                       aa.owlcms_lifter_id_2
+                FROM connected c
+                JOIN public.athlete_aliases aa
+                  ON (aa.usaw_lifter_id IS NOT NULL AND aa.usaw_lifter_id = c.usaw_lifter_id)
+                  OR (aa.iwf_db_lifter_id IS NOT NULL AND aa.iwf_db_lifter_id IN (c.iwf_db_lifter_id, c.iwf_db_lifter_id_2))
+                  OR (aa.iwf_db_lifter_id_2 IS NOT NULL AND aa.iwf_db_lifter_id_2 IN (c.iwf_db_lifter_id, c.iwf_db_lifter_id_2))
+                  OR (aa.owlcms_lifter_id IS NOT NULL AND aa.owlcms_lifter_id IN (c.owlcms_lifter_id, c.owlcms_lifter_id_2))
+                  OR (aa.owlcms_lifter_id_2 IS NOT NULL AND aa.owlcms_lifter_id_2 IN (c.owlcms_lifter_id, c.owlcms_lifter_id_2))
+             ),
+             alias_flags AS (
+                SELECT seed_lifter_id,
+                       bool_or(usaw_lifter_id IS NOT NULL) AS has_usaw_alias,
+                       bool_or(iwf_db_lifter_id IS NOT NULL OR iwf_db_lifter_id_2 IS NOT NULL) AS has_iwf_alias
+                FROM connected
+                GROUP BY seed_lifter_id
+             )
+             SELECT
                 r.*,
                 jsonb_build_object(
                     'lifter_id', ol.lifter_id,
@@ -2704,18 +2744,11 @@ async function assembleOwlcmsMeetPayload(meetId, client) {
                     'club_name', ol.club_name,
                     'membership_number', ol.membership_number
                 ) AS lifter,
-                EXISTS (
-                    SELECT 1 FROM public.athlete_aliases aa
-                    WHERE (aa.owlcms_lifter_id = r.lifter_id OR aa.owlcms_lifter_id_2 = r.lifter_id)
-                      AND aa.usaw_lifter_id IS NOT NULL
-                ) AS has_usaw_alias,
-                EXISTS (
-                    SELECT 1 FROM public.athlete_aliases aa
-                    WHERE (aa.owlcms_lifter_id = r.lifter_id OR aa.owlcms_lifter_id_2 = r.lifter_id)
-                      AND (aa.iwf_db_lifter_id IS NOT NULL OR aa.iwf_db_lifter_id_2 IS NOT NULL)
-                ) AS has_iwf_alias
+                COALESCE(af.has_usaw_alias, false) AS has_usaw_alias,
+                COALESCE(af.has_iwf_alias, false) AS has_iwf_alias
              FROM public.owlcms_meet_results r
              JOIN public.owlcms_lifters ol ON r.lifter_id = ol.lifter_id
+             LEFT JOIN alias_flags af ON af.seed_lifter_id = r.lifter_id
              WHERE r.meet_id = $1
              ORDER BY r.category ASC NULLS LAST, r.total DESC NULLS LAST, r.result_id ASC`,
             [meetId]

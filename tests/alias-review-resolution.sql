@@ -405,6 +405,111 @@ BEGIN
             RAISE EXCEPTION 'Multi-link separation did not atomically remove both aliases and record rejections';
         END IF;
     END;
+
+    -- 15. VERIFY_NO_CHANGE succeeds on already-closed or missing linked ticket; APPROVE_SEPARATION still requires open ticket
+    DECLARE
+        v_closed_ticket UUID;
+        v_closed_item UUID;
+        v_closed_review TEXT;
+        v_closed_sep_review TEXT;
+        v_missing_review TEXT;
+        v_closed_resolved_at TIMESTAMPTZ;
+        v_closed_note TEXT := 'Previously resolved by admin';
+    BEGIN
+        INSERT INTO public.issue_tickets (
+            lookup_token_hash, page_data_source, page_entity_type, page_entity_id, page_url,
+            status, resolved_at, resolved_by_user_id, public_resolution_note
+        ) VALUES (
+            encode(gen_random_bytes(16), 'hex'), 'usaw', 'athlete', v_usaw1::text, 'https://example.test/closed',
+            'resolved', now() - interval '1 hour', v_admin, v_closed_note
+        ) RETURNING id, resolved_at INTO v_closed_ticket, v_closed_resolved_at;
+
+        INSERT INTO public.issue_ticket_items (
+            ticket_id, target_data_source, target_entity_type, target_entity_id, issue_category
+        ) VALUES (
+            v_closed_ticket, 'usaw', 'athlete_profile', v_usaw1::text, 'combined_same_name_athletes'
+        ) RETURNING id INTO v_closed_item;
+
+        INSERT INTO public.admin_review_queue (
+            category, title, status, primary_entity_type, primary_entity_id, evidence
+        ) VALUES (
+            'alias_decouple_review',
+            'Closed ticket VERIFY_NO_CHANGE cleanup',
+            'PENDING',
+            'usaw_lifters',
+            v_usaw1,
+            jsonb_build_object(
+                'issue_ticket_id', v_closed_ticket::text,
+                'issue_ticket_item_id', v_closed_item::text
+            )
+        ) RETURNING id::text INTO v_closed_review;
+
+        v_res := public.resolve_alias_review(
+            v_closed_review, 'VERIFY_NO_CHANGE', NULL, 'Closing stale review', v_admin
+        );
+        IF (v_res->>'success')::boolean IS NOT true
+           OR (v_res->>'ticket_status') <> 'resolved'
+           OR (SELECT status FROM public.admin_review_queue WHERE id::text = v_closed_review) <> 'RESOLVED'
+           OR (SELECT evidence->'alias_resolution'->>'ticket_update_skipped' FROM public.admin_review_queue WHERE id::text = v_closed_review) <> 'true'
+           OR (SELECT status FROM public.issue_tickets WHERE id = v_closed_ticket) <> 'resolved'
+           OR (SELECT resolved_at FROM public.issue_tickets WHERE id = v_closed_ticket) <> v_closed_resolved_at
+           OR (SELECT public_resolution_note FROM public.issue_tickets WHERE id = v_closed_ticket) <> v_closed_note THEN
+            RAISE EXCEPTION 'VERIFY_NO_CHANGE on closed ticket did not preserve ticket state or resolve review';
+        END IF;
+
+        -- Missing linked ticket/item: VERIFY_NO_CHANGE succeeds with ticket_status NULL
+        INSERT INTO public.admin_review_queue (
+            category, title, status, primary_entity_type, primary_entity_id, evidence
+        ) VALUES (
+            'alias_decouple_review',
+            'Missing ticket VERIFY_NO_CHANGE cleanup',
+            'PENDING',
+            'usaw_lifters',
+            v_usaw1,
+            jsonb_build_object(
+                'issue_ticket_id', gen_random_uuid()::text,
+                'issue_ticket_item_id', gen_random_uuid()::text
+            )
+        ) RETURNING id::text INTO v_missing_review;
+
+        v_res := public.resolve_alias_review(
+            v_missing_review, 'VERIFY_NO_CHANGE', NULL, 'Closing orphaned review', v_admin
+        );
+        IF (v_res->>'success')::boolean IS NOT true
+           OR (v_res->>'ticket_status') IS NOT NULL
+           OR (SELECT status FROM public.admin_review_queue WHERE id::text = v_missing_review) <> 'RESOLVED'
+           OR (SELECT evidence->'alias_resolution'->>'ticket_update_skipped' FROM public.admin_review_queue WHERE id::text = v_missing_review) <> 'true' THEN
+            RAISE EXCEPTION 'VERIFY_NO_CHANGE on missing ticket did not resolve review cleanly';
+        END IF;
+
+        -- APPROVE_SEPARATION must still reject already-closed linked tickets
+        INSERT INTO public.admin_review_queue (
+            category, title, status, primary_entity_type, primary_entity_id, evidence
+        ) VALUES (
+            'alias_decouple_review',
+            'Closed ticket APPROVE_SEPARATION rejected',
+            'PENDING',
+            'usaw_lifters',
+            v_usaw1,
+            jsonb_build_object(
+                'issue_ticket_id', v_closed_ticket::text,
+                'issue_ticket_item_id', v_closed_item::text
+            )
+        ) RETURNING id::text INTO v_closed_sep_review;
+
+        v_failed := false;
+        BEGIN
+            PERFORM public.resolve_alias_review(
+                v_closed_sep_review, 'APPROVE_SEPARATION', v_alias1, 'Should be blocked', v_admin
+            );
+        EXCEPTION WHEN check_violation THEN
+            v_failed := true;
+        END;
+        IF NOT v_failed
+           OR (SELECT status FROM public.admin_review_queue WHERE id::text = v_closed_sep_review) <> 'PENDING' THEN
+            RAISE EXCEPTION 'APPROVE_SEPARATION unexpectedly succeeded on a closed ticket';
+        END IF;
+    END;
 END;
 $test$;
 
