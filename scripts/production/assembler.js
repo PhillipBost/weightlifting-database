@@ -2492,8 +2492,8 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
             `SELECT
                 l.source_meet_id::bigint AS owlcms_meet_id,
                 m.meet_name,
-                m.start_date,
-                m.end_date,
+                TO_CHAR(m.start_date, 'YYYY-MM-DD') AS start_date,
+                TO_CHAR(m.end_date, 'YYYY-MM-DD') AS end_date,
                 l.relationship_type,
                 l.date_delta_days,
                 l.exact_snatch_cj_matches
@@ -2539,7 +2539,8 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
             omr.lot_number,
             omr.start_number,
             omr.scale_weight_kg,
-            ol.exact_birth_date
+            omr.raw_payload,
+            TO_CHAR(ol.exact_birth_date, 'YYYY-MM-DD') AS exact_birth_date
          FROM public.owlcms_meet_results omr
          JOIN public.owlcms_lifters ol
            ON ol.lifter_id = omr.lifter_id
@@ -2557,6 +2558,8 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
         byTargetLifter.get(key).push(row);
     }
 
+    const progressionKeyRe = /^(snatch|cleanJerk)[123](Declaration|Change1|Change2|ActualLift|LiftTime|Time)$/;
+
     for (const result of results) {
         const candidates = byTargetLifter.get(String(result[lifterIdKey]));
         if (!candidates || candidates.length === 0) continue;
@@ -2571,6 +2574,20 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
         );
 
         if (matched) {
+            const rp = (matched.raw_payload && typeof matched.raw_payload === 'object') ? matched.raw_payload : null;
+            let attemptProgression = null;
+            if (rp) {
+                const extracted = {};
+                for (const [k, v] of Object.entries(rp)) {
+                    if (progressionKeyRe.test(k) && v !== null && v !== undefined) {
+                        extracted[k] = v;
+                    }
+                }
+                if (Object.keys(extracted).length > 0) {
+                    attemptProgression = extracted;
+                }
+            }
+
             result.owlcms_enrichment = {
                 owlcms_meet_id: matched.owlcms_meet_id,
                 owlcms_result_id: matched.owlcms_result_id,
@@ -2584,12 +2601,58 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
                 lot_number: matched.lot_number,
                 start_number: matched.start_number,
                 scale_weight_kg: matched.scale_weight_kg,
-                exact_birth_date: matched.exact_birth_date
+                exact_birth_date: matched.exact_birth_date,
+                entry_total: rp ? (rp.entryTotal ?? rp.entry_total ?? null) : null,
+                attempt_progression: attemptProgression
             };
         }
     }
 
     return { linkedOwlcmsMeets };
+}
+
+/**
+ * Fetch confirmed reverse cross-federation meet links (USAW / IWF) for an OWLCMS meet shard.
+ */
+async function fetchConfirmedTargetMeetsForOwlcms(client, owlcmsMeetId) {
+    try {
+        const res = await client.query(
+            `SELECT
+                l.target_federation AS federation,
+                l.target_meet_id AS meet_id,
+                CASE
+                    WHEN l.target_federation = 'usaw' THEN um."Meet"
+                    WHEN l.target_federation = 'iwf' THEN im.meet
+                    ELSE NULL
+                END AS meet_name,
+                CASE
+                    WHEN l.target_federation = 'usaw' THEN TO_CHAR(um."Date", 'YYYY-MM-DD')
+                    WHEN l.target_federation = 'iwf' THEN COALESCE(TO_CHAR(im.date_iso, 'YYYY-MM-DD'), im.date)
+                    ELSE NULL
+                END AS start_date,
+                l.relationship_type,
+                l.date_delta_days,
+                l.exact_snatch_cj_matches
+             FROM public.cross_federation_meet_links l
+             LEFT JOIN public.usaw_meets um
+               ON l.target_federation = 'usaw'
+              AND um.meet_id::text = l.target_meet_id
+             LEFT JOIN public.iwf_meets im
+               ON l.target_federation = 'iwf'
+              AND im.iwf_meet_id = l.target_meet_id
+             WHERE l.source_federation = 'owlcms'
+               AND l.source_meet_id = $1
+               AND l.status = 'confirmed'
+             ORDER BY l.exact_snatch_cj_matches DESC, l.target_federation ASC, l.target_meet_id ASC`,
+            [String(owlcmsMeetId)]
+        );
+        return res.rows || [];
+    } catch (err) {
+        if (err && err.code === '42P01') {
+            return [];
+        }
+        throw err;
+    }
 }
 
 /**
@@ -2945,6 +3008,8 @@ async function assembleOwlcmsMeetPayload(meetId, client) {
         categories: Array.from(categories)
     };
 
+    const linkedFederationMeets = await fetchConfirmedTargetMeetsForOwlcms(client, meetId);
+
     return {
         schema_version: MEET_SHARD_SCHEMA_VERSION,
         generated_at: new Date().toISOString(),
@@ -2970,6 +3035,7 @@ async function assembleOwlcmsMeetPayload(meetId, client) {
             raw_payload: rawPayload,
             summary
         },
+        linked_federation_meets: linkedFederationMeets,
         results: enrichedResults
     };
 }
