@@ -2577,6 +2577,43 @@ function buildOwlcmsSessionsMap(rawLinkRows, referencedSessionsByMeetId) {
 }
 
 /**
+ * Coerce a finite numeric value (or numeric string) to a JS number; otherwise null.
+ */
+function toNullableFiniteNumber(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const num = Number(value);
+    return Number.isFinite(num) ? num : null;
+}
+
+/**
+ * Normalize an OWLCMS participations array (from owlcms_meet_results.participations
+ * or raw_payload.participations fallback) to consistent objects with numeric ranks.
+ */
+function normalizeOwlcmsParticipations(rawParticipations) {
+    if (!Array.isArray(rawParticipations)) return [];
+    const out = [];
+    for (const p of rawParticipations) {
+        if (!p || typeof p !== 'object') continue;
+        const categoryCode = typeof p.categoryCode === 'string' ? p.categoryCode.trim() : '';
+        if (!categoryCode) continue;
+        const entry = {
+            categoryCode,
+            totalRank: toNullableFiniteNumber(p.totalRank),
+            snatchRank: toNullableFiniteNumber(p.snatchRank),
+            cleanJerkRank: toNullableFiniteNumber(p.cleanJerkRank)
+        };
+        if (p.championshipType !== undefined) {
+            entry.championshipType = p.championshipType === null ? null : String(p.championshipType);
+        }
+        if (p.teamMember !== undefined) {
+            entry.teamMember = Boolean(p.teamMember);
+        }
+        out.push(entry);
+    }
+    return out;
+}
+
+/**
  * Attach optional read-only OWLCMS enrichment strictly from status = 'confirmed'
  * rows in public.cross_federation_meet_links. Never overwrites source USAW/IWF fields.
  */
@@ -2592,6 +2629,12 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
                 l.relationship_type,
                 l.date_delta_days,
                 l.exact_snatch_cj_matches,
+                m.latitude,
+                m.longitude,
+                m.city,
+                m.country,
+                m.venue,
+                m.host_country_code,
                 m.raw_payload->'sessions' AS owlcms_sessions
              FROM public.cross_federation_meet_links l
              JOIN public.owlcms_meets m
@@ -2637,6 +2680,8 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
             omr.start_number,
             omr.body_weight_kg,
             omr.scale_weight_kg,
+            omr.category,
+            omr.participations,
             omr.raw_payload,
             TO_CHAR(ol.exact_birth_date, 'YYYY-MM-DD') AS exact_birth_date
          FROM public.owlcms_meet_results omr
@@ -2707,6 +2752,8 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
                 scale_weight_kg: matched.scale_weight_kg,
                 exact_birth_date: matched.exact_birth_date,
                 entry_total: rp ? (rp.entryTotal ?? rp.entry_total ?? null) : null,
+                category: (typeof matched.category === 'string' && matched.category.trim() !== '') ? matched.category.trim() : null,
+                participations: normalizeOwlcmsParticipations(matched.participations ?? rp?.participations),
                 attempt_progression: attemptProgression
             };
 

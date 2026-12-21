@@ -33,6 +33,10 @@
    - Work through host diagnostics, troubleshooting, and operational procedures strictly one step at a time.
    - Whenever an anticipated decision fork exists, provide only the single step needed to reach that fork, stop, and await user feedback before prescribing the next action.
 
+5. **Cross-Repository Frontend Handoff Notes**:
+   - Whenever completing a backend, database, or shard-pipeline change driven by a frontend specification or impacting a shared payload contract, always include a concise, copy-paste-ready handoff note for the frontend Large Language Model (LLM) in the final response.
+   - The note must specify exact changed fields, null/empty behavior, exact JavaScript Object Notation (JSON) serialization types (number versus string for `bigint`/`numeric` columns via `node-postgres`), test status, and whether live shard regeneration or deployment is complete or still pending.
+
 ## 3. System Architecture Reference
 
 All data models, cross-federation linking pipelines, pairwise graph integrity (`check_alias_type = 2`), concurrency locking, and ingestion specifications are maintained in [ARCHITECTURE.md](ARCHITECTURE.md).

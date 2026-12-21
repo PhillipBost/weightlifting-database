@@ -155,6 +155,12 @@ describe('enrichResultsWithConfirmedOwlcms', () => {
                             relationship_type: 'same_meet',
                             date_delta_days: 0,
                             exact_snatch_cj_matches: 10,
+                            latitude: 37.7749,
+                            longitude: -122.4194,
+                            city: 'San Francisco',
+                            country: 'United States',
+                            venue: 'Civic Auditorium',
+                            host_country_code: 'USA',
                             owlcms_sessions: [
                                 {
                                     name: 'Early',
@@ -179,6 +185,12 @@ describe('enrichResultsWithConfirmedOwlcms', () => {
                             relationship_type: 'overlap',
                             date_delta_days: 1,
                             exact_snatch_cj_matches: 1,
+                            latitude: null,
+                            longitude: null,
+                            city: null,
+                            country: null,
+                            venue: null,
+                            host_country_code: null,
                             owlcms_sessions: [
                                 {
                                     name: 'M55/60',
@@ -208,6 +220,24 @@ describe('enrichResultsWithConfirmedOwlcms', () => {
                             start_number: 12,
                             body_weight_kg: '59.25',
                             scale_weight_kg: 59.3,
+                            category: 'P17_M60',
+                            participations: [
+                                {
+                                    categoryCode: 'P17_M60',
+                                    championshipType: 'PanAmU17',
+                                    totalRank: '1',
+                                    snatchRank: 1,
+                                    cleanJerkRank: 2,
+                                    teamMember: true
+                                },
+                                {
+                                    categoryCode: 'JR_M60',
+                                    championshipType: null,
+                                    totalRank: null,
+                                    snatchRank: 3,
+                                    cleanJerkRank: null
+                                }
+                            ],
                             raw_payload: null,
                             exact_birth_date: '2000-01-01'
                         },
@@ -228,7 +258,18 @@ describe('enrichResultsWithConfirmedOwlcms', () => {
                             start_number: 4,
                             body_weight_kg: null,
                             scale_weight_kg: 58.9,
-                            raw_payload: null,
+                            category: ' ',
+                            participations: null,
+                            raw_payload: {
+                                participations: [
+                                    {
+                                        categoryCode: 'P17_M60',
+                                        totalRank: 3,
+                                        snatchRank: 4,
+                                        cleanJerkRank: 3
+                                    }
+                                ]
+                            },
                             exact_birth_date: null
                         }
                     ]
@@ -250,13 +291,56 @@ describe('enrichResultsWithConfirmedOwlcms', () => {
 
         expect(results[0].owlcms_enrichment.body_weight_kg).toBe(59.25);
         expect(results[0].owlcms_enrichment.scale_weight_kg).toBe(59.3);
+        expect(results[0].owlcms_enrichment.category).toBe('P17_M60');
+        expect(results[0].owlcms_enrichment.participations).toEqual([
+            {
+                categoryCode: 'P17_M60',
+                championshipType: 'PanAmU17',
+                totalRank: 1,
+                snatchRank: 1,
+                cleanJerkRank: 2,
+                teamMember: true
+            },
+            {
+                categoryCode: 'JR_M60',
+                championshipType: null,
+                totalRank: null,
+                snatchRank: 3,
+                cleanJerkRank: null
+            }
+        ]);
         expect(results[0].body_weight_kg).toBe(59.5);
         expect(results[1].owlcms_enrichment.body_weight_kg).toBeNull();
         expect(results[1].owlcms_enrichment.scale_weight_kg).toBe(58.9);
+        expect(results[1].owlcms_enrichment.category).toBeNull();
+        expect(results[1].owlcms_enrichment.participations).toEqual([
+            {
+                categoryCode: 'P17_M60',
+                totalRank: 3,
+                snatchRank: 4,
+                cleanJerkRank: 3
+            }
+        ]);
 
         expect(linkedOwlcmsMeets).toHaveLength(2);
         expect(linkedOwlcmsMeets[0]).not.toHaveProperty('owlcms_sessions');
+        expect(linkedOwlcmsMeets[0]).toMatchObject({
+            latitude: 37.7749,
+            longitude: -122.4194,
+            city: 'San Francisco',
+            country: 'United States',
+            venue: 'Civic Auditorium',
+            host_country_code: 'USA'
+        });
         expect(linkedOwlcmsMeets[1]).not.toHaveProperty('owlcms_sessions');
+        expect(linkedOwlcmsMeets[1]).toMatchObject({
+            latitude: null,
+            longitude: null,
+            city: null,
+            country: null,
+            venue: null,
+            host_country_code: null
+        });
 
         expect(owlcmsSessions).toEqual({
             '4': {
