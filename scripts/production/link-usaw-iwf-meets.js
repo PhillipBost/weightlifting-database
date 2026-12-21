@@ -171,7 +171,8 @@ overlap_candidates AS (
       AND ($3::text[] IS NULL OR COALESCE(im.iwf_meet_id, im.db_meet_id::text) = ANY($3::text[]))
       AND (
           $4::int IS NULL
-          OR um.updated_at >= NOW() - ($4::int * INTERVAL '1 day')
+          OR ur.updated_at >= NOW() - ($4::int * INTERVAL '1 day')
+          OR ir.updated_at >= NOW() - ($4::int * INTERVAL '1 day')
           OR im.updated_at >= NOW() - ($4::int * INTERVAL '1 day')
       )
       AND COALESCE(
