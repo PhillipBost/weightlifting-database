@@ -25,6 +25,7 @@ const minimist = require('minimist');
 const { OWLCMS_MANUAL_MAP, OWLCMS_BLACKLIST_MAP } = require('../shared/athlete-mappings.js');
 const { generateAthlete } = require('./assembler.js');
 const { applyTokenAsymmetryGuard } = require('./lib/athlete-evaluator-engine.js');
+const { runLinkUsawIwfMeets } = require('./link-usaw-iwf-meets.js');
 
 const supabase = createClient(
     process.env.SUPABASE_URL,
@@ -544,6 +545,11 @@ async function run() {
 
     if (verifiedAliases.length === 0) {
         console.log('No new USAW ↔ OWLCMS links found. athlete_aliases unchanged.');
+        try {
+            await runLinkUsawIwfMeets({ days: 7, dryRun: isDryRun });
+        } catch (meetLinkErr) {
+            console.warn('[USAW-IWF-MEET-LINKER] Non-fatal warning:', meetLinkErr.message);
+        }
         process.exit(0);
     }
 
@@ -582,6 +588,12 @@ async function run() {
         }
     } else {
         console.log(`[DRY RUN] Would insert ${verifiedAliases.length} USAW ↔ OWLCMS aliases.`);
+    }
+
+    try {
+        await runLinkUsawIwfMeets({ days: 7, dryRun: isDryRun });
+    } catch (meetLinkErr) {
+        console.warn('[USAW-IWF-MEET-LINKER] Non-fatal warning:', meetLinkErr.message);
     }
 
     console.log(`\n[USAW → OWLCMS ATHLETE LINKER] Done.\n`);

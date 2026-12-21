@@ -2464,19 +2464,23 @@ async function assembleUsawMeetPayload(meetId, client) {
     `;
     const resultsRes = await client.query(resultsQuery, [meetId]);
     const results = resultsRes.rows || [];
-    const { linkedOwlcmsMeets } = await enrichResultsWithConfirmedOwlcms(
-        client,
-        'usaw',
-        String(meetId),
-        results,
-        'lifter_id'
-    );
+    const [{ linkedOwlcmsMeets }, linkedFederationMeets] = await Promise.all([
+        enrichResultsWithConfirmedOwlcms(
+            client,
+            'usaw',
+            String(meetId),
+            results,
+            'lifter_id'
+        ),
+        fetchConfirmedConnectedMeets(client, 'usaw', String(meetId))
+    ]);
 
     return {
         schema_version: MEET_SHARD_SCHEMA_VERSION,
         generated_at: new Date().toISOString(),
         meet: meetRes.rows[0],
         linked_owlcms_meets: linkedOwlcmsMeets,
+        linked_federation_meets: linkedFederationMeets,
         results
     };
 }
@@ -2612,39 +2616,109 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
 }
 
 /**
- * Fetch confirmed reverse cross-federation meet links (USAW / IWF) for an OWLCMS meet shard.
+ * Fetch confirmed connected cross-federation meets symmetrically via WITH RECURSIVE
+ * over status = 'confirmed' rows in public.cross_federation_meet_links.
+ * Enables transitive links (e.g., iwf:705 <-> owlcms:4 <-> usaw:7496).
  */
-async function fetchConfirmedTargetMeetsForOwlcms(client, owlcmsMeetId) {
+async function fetchConfirmedConnectedMeets(client, seedFederation, seedMeetId) {
     try {
         const res = await client.query(
-            `SELECT
-                l.target_federation AS federation,
-                l.target_meet_id AS meet_id,
+            `WITH RECURSIVE edges AS (
+                SELECT
+                    source_federation AS fed_a,
+                    source_meet_id AS id_a,
+                    target_federation AS fed_b,
+                    target_meet_id AS id_b,
+                    relationship_type,
+                    date_delta_days,
+                    exact_snatch_cj_matches
+                FROM public.cross_federation_meet_links
+                WHERE status = 'confirmed'
+                UNION ALL
+                SELECT
+                    target_federation AS fed_a,
+                    target_meet_id AS id_a,
+                    source_federation AS fed_b,
+                    source_meet_id AS id_b,
+                    relationship_type,
+                    CASE WHEN date_delta_days IS NOT NULL THEN -date_delta_days ELSE NULL END AS date_delta_days,
+                    exact_snatch_cj_matches
+                FROM public.cross_federation_meet_links
+                WHERE status = 'confirmed'
+            ),
+            walk AS (
+                SELECT
+                    e.fed_b AS federation,
+                    e.id_b AS meet_id,
+                    e.relationship_type,
+                    e.date_delta_days,
+                    e.exact_snatch_cj_matches,
+                    1 AS hop_distance,
+                    ARRAY[$1::text || ':' || $2::text, e.fed_b || ':' || e.id_b] AS visited
+                FROM edges e
+                WHERE e.fed_a = $1
+                  AND e.id_a = $2
+
+                UNION ALL
+
+                SELECT
+                    e.fed_b AS federation,
+                    e.id_b AS meet_id,
+                    e.relationship_type,
+                    e.date_delta_days,
+                    e.exact_snatch_cj_matches,
+                    w.hop_distance + 1 AS hop_distance,
+                    w.visited || (e.fed_b || ':' || e.id_b)
+                FROM walk w
+                JOIN edges e
+                  ON e.fed_a = w.federation
+                 AND e.id_a = w.meet_id
+                WHERE w.hop_distance < 4
+                  AND NOT ((e.fed_b || ':' || e.id_b) = ANY(w.visited))
+            ),
+            best_paths AS (
+                SELECT DISTINCT ON (federation, meet_id)
+                    federation,
+                    meet_id,
+                    relationship_type,
+                    date_delta_days,
+                    exact_snatch_cj_matches,
+                    hop_distance
+                FROM walk
+                WHERE NOT (federation = $1 AND meet_id = $2)
+                ORDER BY federation, meet_id, hop_distance ASC, exact_snatch_cj_matches DESC
+            )
+            SELECT
+                bp.federation,
+                bp.meet_id,
                 CASE
-                    WHEN l.target_federation = 'usaw' THEN um."Meet"
-                    WHEN l.target_federation = 'iwf' THEN im.meet
+                    WHEN bp.federation = 'owlcms' THEN om.meet_name
+                    WHEN bp.federation = 'usaw' THEN um."Meet"
+                    WHEN bp.federation = 'iwf' THEN im.meet
                     ELSE NULL
                 END AS meet_name,
                 CASE
-                    WHEN l.target_federation = 'usaw' THEN TO_CHAR(um."Date", 'YYYY-MM-DD')
-                    WHEN l.target_federation = 'iwf' THEN COALESCE(TO_CHAR(im.date_iso, 'YYYY-MM-DD'), im.date)
+                    WHEN bp.federation = 'owlcms' THEN TO_CHAR(om.start_date, 'YYYY-MM-DD')
+                    WHEN bp.federation = 'usaw' THEN TO_CHAR(um."Date", 'YYYY-MM-DD')
+                    WHEN bp.federation = 'iwf' THEN COALESCE(TO_CHAR(im.date_iso, 'YYYY-MM-DD'), im.date)
                     ELSE NULL
                 END AS start_date,
-                l.relationship_type,
-                l.date_delta_days,
-                l.exact_snatch_cj_matches
-             FROM public.cross_federation_meet_links l
+                bp.relationship_type,
+                bp.date_delta_days,
+                bp.exact_snatch_cj_matches,
+                bp.hop_distance
+             FROM best_paths bp
+             LEFT JOIN public.owlcms_meets om
+               ON bp.federation = 'owlcms'
+              AND om.meet_id::text = bp.meet_id
              LEFT JOIN public.usaw_meets um
-               ON l.target_federation = 'usaw'
-              AND um.meet_id::text = l.target_meet_id
+               ON bp.federation = 'usaw'
+              AND um.meet_id::text = bp.meet_id
              LEFT JOIN public.iwf_meets im
-               ON l.target_federation = 'iwf'
-              AND im.iwf_meet_id = l.target_meet_id
-             WHERE l.source_federation = 'owlcms'
-               AND l.source_meet_id = $1
-               AND l.status = 'confirmed'
-             ORDER BY l.exact_snatch_cj_matches DESC, l.target_federation ASC, l.target_meet_id ASC`,
-            [String(owlcmsMeetId)]
+               ON bp.federation = 'iwf'
+              AND im.iwf_meet_id = bp.meet_id
+             ORDER BY bp.hop_distance ASC, bp.exact_snatch_cj_matches DESC, bp.federation ASC, bp.meet_id ASC`,
+            [String(seedFederation), String(seedMeetId)]
         );
         return res.rows || [];
     } catch (err) {
@@ -2733,13 +2807,16 @@ async function assembleIwfMeetPayload(meetIdentifier, client, isDbMeetId = false
     ]);
 
     const iwfResults = resultsRes.rows || [];
-    const { linkedOwlcmsMeets } = await enrichResultsWithConfirmedOwlcms(
-        client,
-        'iwf',
-        String(meetRow.iwf_meet_id),
-        iwfResults,
-        'db_lifter_id'
-    );
+    const [{ linkedOwlcmsMeets }, linkedFederationMeets] = await Promise.all([
+        enrichResultsWithConfirmedOwlcms(
+            client,
+            'iwf',
+            String(meetRow.iwf_meet_id),
+            iwfResults,
+            'db_lifter_id'
+        ),
+        fetchConfirmedConnectedMeets(client, 'iwf', String(meetRow.iwf_meet_id))
+    ]);
 
     return {
         canonicalMeetId: meetRow.iwf_meet_id,
@@ -2749,6 +2826,7 @@ async function assembleIwfMeetPayload(meetIdentifier, client, isDbMeetId = false
             meet: meetRow,
             locations: locRes.rows || [],
             linked_owlcms_meets: linkedOwlcmsMeets,
+            linked_federation_meets: linkedFederationMeets,
             results: iwfResults
         }
     };
@@ -3008,7 +3086,7 @@ async function assembleOwlcmsMeetPayload(meetId, client) {
         categories: Array.from(categories)
     };
 
-    const linkedFederationMeets = await fetchConfirmedTargetMeetsForOwlcms(client, meetId);
+    const linkedFederationMeets = await fetchConfirmedConnectedMeets(client, 'owlcms', String(meetId));
 
     return {
         schema_version: MEET_SHARD_SCHEMA_VERSION,

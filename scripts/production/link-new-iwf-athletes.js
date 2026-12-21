@@ -21,6 +21,7 @@ const minimist = require('minimist');
 const { MANUAL_ATHLETE_MAP, BLACKLIST_ATHLETE_MAP, IWF_DUPLICATE_MAP, MANUAL_MEET_MAP, OWLCMS_MANUAL_MAP, OWLCMS_BLACKLIST_MAP } = require('../shared/athlete-mappings.js');
 const { generateAthlete } = require('./assembler.js');
 const { applyTokenAsymmetryGuard } = require('./lib/athlete-evaluator-engine.js');
+const { runLinkUsawIwfMeets } = require('./link-usaw-iwf-meets.js');
 
 const supabase = createClient(
     process.env.SUPABASE_URL,
@@ -1191,6 +1192,12 @@ async function run() {
         } else {
             console.log(`[DRY RUN] Would insert ${verifiedIwfOwlcmsAliases.length} IWF ↔ OWLCMS pairwise aliases.`);
         }
+    }
+
+    try {
+        await runLinkUsawIwfMeets({ days: 7, dryRun: isDryRun });
+    } catch (meetLinkErr) {
+        console.warn('[USAW-IWF-MEET-LINKER] Non-fatal warning:', meetLinkErr.message);
     }
 
     emitSummary();
