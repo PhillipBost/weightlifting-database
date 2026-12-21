@@ -2464,7 +2464,7 @@ async function assembleUsawMeetPayload(meetId, client) {
     `;
     const resultsRes = await client.query(resultsQuery, [meetId]);
     const results = resultsRes.rows || [];
-    const [{ linkedOwlcmsMeets }, linkedFederationMeets] = await Promise.all([
+    const [{ linkedOwlcmsMeets, owlcmsSessions }, linkedFederationMeets] = await Promise.all([
         enrichResultsWithConfirmedOwlcms(
             client,
             'usaw',
@@ -2480,9 +2480,93 @@ async function assembleUsawMeetPayload(meetId, client) {
         generated_at: new Date().toISOString(),
         meet: meetRes.rows[0],
         linked_owlcms_meets: linkedOwlcmsMeets,
+        owlcms_sessions: owlcmsSessions,
         linked_federation_meets: linkedFederationMeets,
         results
     };
+}
+
+/**
+ * Preserve raw local ISO-like timestamp strings (YYYY-MM-DDTHH:mm:ss) from OWLCMS
+ * without Date/UTC conversion. Returns null for empty or missing values.
+ */
+function toRawLocalTimestamp(value) {
+    if (value === null || value === undefined) return null;
+    const str = String(value).trim();
+    if (!str) return null;
+    const match = str.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})/);
+    return match ? match[1] : str;
+}
+
+/**
+ * Build a map keyed by String(owlcms_meet_id) -> session_name containing session
+ * descriptor and timing metadata sourced from owlcms_meets.raw_payload.sessions.
+ * Sessions are sorted chronologically across the FULL meet by competitionTime to
+ * assign 1-based session_number, then filtered to only sessions referenced by at
+ * least one enriched result in the shard.
+ */
+function buildOwlcmsSessionsMap(rawLinkRows, referencedSessionsByMeetId) {
+    const out = {};
+    if (!Array.isArray(rawLinkRows) || !referencedSessionsByMeetId || referencedSessionsByMeetId.size === 0) {
+        return out;
+    }
+
+    for (const row of rawLinkRows) {
+        const meetKey = String(row.owlcms_meet_id);
+        const referenced = referencedSessionsByMeetId.get(meetKey);
+        if (!referenced || referenced.size === 0) continue;
+        if (!Array.isArray(row.owlcms_sessions) || row.owlcms_sessions.length === 0) continue;
+
+        const validSessions = row.owlcms_sessions
+            .filter(s => s && typeof s === 'object' && typeof s.name === 'string' && s.name.trim() !== '')
+            .map(s => ({
+                name: s.name,
+                platform_name: (s.platformName !== undefined && s.platformName !== null && String(s.platformName).trim() !== '')
+                    ? String(s.platformName).trim()
+                    : null,
+                weigh_in_time: toRawLocalTimestamp(s.weighInTime),
+                competition_time: toRawLocalTimestamp(s.competitionTime),
+                first_snatch_time: toRawLocalTimestamp(s.firstSnatchTime),
+                last_cj_decision_time: toRawLocalTimestamp(s.lastCJDecisionTime)
+            }));
+
+        if (validSessions.length === 0) continue;
+
+        validSessions.sort((a, b) => {
+            const ta = a.competition_time;
+            const tb = b.competition_time;
+            if (ta && tb) {
+                if (ta < tb) return -1;
+                if (ta > tb) return 1;
+            } else if (ta && !tb) {
+                return -1;
+            } else if (!ta && tb) {
+                return 1;
+            }
+            if (a.name < b.name) return -1;
+            if (a.name > b.name) return 1;
+            return 0;
+        });
+
+        const meetSessions = {};
+        validSessions.forEach((session, idx) => {
+            if (!referenced.has(session.name)) return;
+            meetSessions[session.name] = {
+                session_number: idx + 1,
+                platform_name: session.platform_name,
+                weigh_in_time: session.weigh_in_time,
+                competition_time: session.competition_time,
+                first_snatch_time: session.first_snatch_time,
+                last_cj_decision_time: session.last_cj_decision_time
+            };
+        });
+
+        if (Object.keys(meetSessions).length > 0) {
+            out[meetKey] = meetSessions;
+        }
+    }
+
+    return out;
 }
 
 /**
@@ -2500,7 +2584,8 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
                 TO_CHAR(m.end_date, 'YYYY-MM-DD') AS end_date,
                 l.relationship_type,
                 l.date_delta_days,
-                l.exact_snatch_cj_matches
+                l.exact_snatch_cj_matches,
+                m.raw_payload->'sessions' AS owlcms_sessions
              FROM public.cross_federation_meet_links l
              JOIN public.owlcms_meets m
                ON m.meet_id = l.source_meet_id::bigint
@@ -2513,17 +2598,18 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
         );
     } catch (err) {
         if (err && err.code === '42P01') {
-            return { linkedOwlcmsMeets: [] };
+            return { linkedOwlcmsMeets: [], owlcmsSessions: {} };
         }
         throw err;
     }
 
-    const linkedOwlcmsMeets = linksRes.rows || [];
-    if (linkedOwlcmsMeets.length === 0 || !Array.isArray(results) || results.length === 0) {
-        return { linkedOwlcmsMeets };
+    const rawLinks = linksRes.rows || [];
+    const linkedOwlcmsMeets = rawLinks.map(({ owlcms_sessions, ...rest }) => rest);
+    if (rawLinks.length === 0 || !Array.isArray(results) || results.length === 0) {
+        return { linkedOwlcmsMeets, owlcmsSessions: {} };
     }
 
-    const owlcmsMeetIds = linkedOwlcmsMeets.map(m => m.owlcms_meet_id);
+    const owlcmsMeetIds = rawLinks.map(m => m.owlcms_meet_id);
     const aliasJoinCol = targetFederation === 'usaw' ? 'aa.usaw_lifter_id' : 'aa.iwf_db_lifter_id';
 
     const enrichRes = await client.query(
@@ -2542,6 +2628,7 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
             omr.session_name,
             omr.lot_number,
             omr.start_number,
+            omr.body_weight_kg,
             omr.scale_weight_kg,
             omr.raw_payload,
             TO_CHAR(ol.exact_birth_date, 'YYYY-MM-DD') AS exact_birth_date
@@ -2563,6 +2650,7 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
     }
 
     const progressionKeyRe = /^(snatch|cleanJerk)[123](Declaration|Change1|Change2|ActualLift|LiftTime|Time)$/;
+    const referencedSessionsByMeetId = new Map();
 
     for (const result of results) {
         const candidates = byTargetLifter.get(String(result[lifterIdKey]));
@@ -2592,6 +2680,10 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
                 }
             }
 
+            const parsedBodyWeight = (matched.body_weight_kg !== null && matched.body_weight_kg !== undefined)
+                ? Number(matched.body_weight_kg)
+                : null;
+
             result.owlcms_enrichment = {
                 owlcms_meet_id: matched.owlcms_meet_id,
                 owlcms_result_id: matched.owlcms_result_id,
@@ -2604,15 +2696,25 @@ async function enrichResultsWithConfirmedOwlcms(client, targetFederation, target
                 session_name: matched.session_name,
                 lot_number: matched.lot_number,
                 start_number: matched.start_number,
+                body_weight_kg: (parsedBodyWeight !== null && Number.isFinite(parsedBodyWeight)) ? parsedBodyWeight : null,
                 scale_weight_kg: matched.scale_weight_kg,
                 exact_birth_date: matched.exact_birth_date,
                 entry_total: rp ? (rp.entryTotal ?? rp.entry_total ?? null) : null,
                 attempt_progression: attemptProgression
             };
+
+            if (typeof matched.session_name === 'string' && matched.session_name.trim() !== '') {
+                const meetKey = String(matched.owlcms_meet_id);
+                if (!referencedSessionsByMeetId.has(meetKey)) {
+                    referencedSessionsByMeetId.set(meetKey, new Set());
+                }
+                referencedSessionsByMeetId.get(meetKey).add(matched.session_name);
+            }
         }
     }
 
-    return { linkedOwlcmsMeets };
+    const owlcmsSessions = buildOwlcmsSessionsMap(rawLinks, referencedSessionsByMeetId);
+    return { linkedOwlcmsMeets, owlcmsSessions };
 }
 
 /**
@@ -2807,7 +2909,7 @@ async function assembleIwfMeetPayload(meetIdentifier, client, isDbMeetId = false
     ]);
 
     const iwfResults = resultsRes.rows || [];
-    const [{ linkedOwlcmsMeets }, linkedFederationMeets] = await Promise.all([
+    const [{ linkedOwlcmsMeets, owlcmsSessions }, linkedFederationMeets] = await Promise.all([
         enrichResultsWithConfirmedOwlcms(
             client,
             'iwf',
@@ -2826,6 +2928,7 @@ async function assembleIwfMeetPayload(meetIdentifier, client, isDbMeetId = false
             meet: meetRow,
             locations: locRes.rows || [],
             linked_owlcms_meets: linkedOwlcmsMeets,
+            owlcms_sessions: owlcmsSessions,
             linked_federation_meets: linkedFederationMeets,
             results: iwfResults
         }
@@ -3189,5 +3292,7 @@ module.exports = {
     resolveShardCountry,
     resolveClusterNamePolicy,
     buildHistoricalNamesByShard,
-    parseOwlcmsCategory
+    parseOwlcmsCategory,
+    buildOwlcmsSessionsMap,
+    enrichResultsWithConfirmedOwlcms
 };
