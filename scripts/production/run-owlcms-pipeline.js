@@ -142,6 +142,17 @@ async function runPipeline(options = {}) {
             }
         }
 
+        // Step 2.5: Cross-federation same-event meet overlap detection (non-blocking)
+        // Stages pairs as status = 'detected' in public.cross_federation_meet_links;
+        // shard enrichment strictly uses status = 'confirmed'.
+        console.log('\n⚡ [PIPELINE] Step 2.5: Detecting cross-federation OWLCMS meet overlaps...');
+        try {
+            const meetLinkArgs = options.meet_id ? ['--meet-id', String(options.meet_id)] : [];
+            await runChildScript('scripts/production/link-owlcms-meets.js', meetLinkArgs);
+        } catch (linkErr) {
+            console.warn('[PIPELINE] Non-fatal meet overlap detection warning:', linkErr.message);
+        }
+
         // Step 3: Final sweep to verify all meets have coordinates and result country codes are synchronized
         console.log('\n⚡ [PIPELINE] Step 3: Running final geocode and country-code sweep...');
         await runChildScript('scripts/production/sweep-owlcms-geocodes.js');

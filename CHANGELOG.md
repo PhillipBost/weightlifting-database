@@ -2,6 +2,14 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Added] - 2026-12-20 (Eastern Standard Time)
+
+- **Cross-Federation Meet Overlap Detection & Confirmed-Only Open Weightlifting Competition Management System (OWLCMS) Shard Enrichment (`migrations/create_cross_federation_meet_links.sql`, `scripts/production/link-owlcms-meets.js`, `scripts/production/run-owlcms-pipeline.js`, `scripts/production/assembler.js`)**:
+  - Added owner-run Structured Query Language (SQL) migration `migrations/create_cross_federation_meet_links.sql` creating `public.cross_federation_meet_links` (pairwise meet-level link table mirroring `public.athlete_aliases`) with Row-Level Security (RLS) restricted to `service_role`/`postgres`, automatic `updated_at` trigger, and `public.meet_shard_queue` triggers firing when `status = 'confirmed'` links change.
+  - Added `scripts/production/link-owlcms-meets.js` to detect OWLCMS ↔ USA Weightlifting (USAW) and International Weightlifting Federation (IWF) same-event overlaps across `public.athlete_aliases` using date proximity (default `±7` days) and exact snatch + clean and jerk (C&J) matches, classifying `full_1_to_1`, `subset_overlap`, and `single_athlete_overlap`, staging rows as `status = 'detected'`, and skipping `manual_override = true` or `status = 'rejected'` rows. Supports `--meet-id`, `--day-window`, and `--dry-run`.
+  - Updated `scripts/production/run-owlcms-pipeline.js` with non-fatal Step 2.5 running `scripts/production/link-owlcms-meets.js` immediately after cross-federation athlete linking.
+  - Updated `scripts/production/assembler.js` (`assembleUsawMeetPayload`, `assembleIwfMeetPayload`, and `enrichResultsWithConfirmedOwlcms`) to attach non-destructive `linked_owlcms_meets` and per-result `owlcms_enrichment` (`snatch_1_time`..`cj_3_time`, `session_name`, `lot_number`, `start_number`, `scale_weight_kg`, `exact_birth_date`) strictly from `status = 'confirmed'` links while leaving USAW/IWF source columns untouched.
+
 ## [Added] - 2026-12-19 (Eastern Standard Time)
 
 - **Transitive Connected-Component `CONFIRM_MATCH` Remote Procedure Call (RPC), Evaluator Cluster Suppression & Meet-Shard Transitive Alias Flags (`migrations/add_confirm_athlete_match_rpc.sql`, `scripts/production/run-athlete-linking-evaluator.js`, `scripts/production/assembler.js`, `tests/run-athlete-linking-evaluator-orphans.test.js`)**:
