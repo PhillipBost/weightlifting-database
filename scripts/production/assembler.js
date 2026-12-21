@@ -2492,6 +2492,13 @@ async function assembleUsawMeetPayload(meetId, client) {
  */
 function toRawLocalTimestamp(value) {
     if (value === null || value === undefined) return null;
+    if (Array.isArray(value) && value.length >= 3) {
+        const [year, month, day, hour = 0, minute = 0, second = 0] = value.map(Number);
+        if ([year, month, day, hour, minute, second].every(Number.isFinite)) {
+            const pad2 = n => String(Math.trunc(n)).padStart(2, '0');
+            return `${String(Math.trunc(year)).padStart(4, '0')}-${pad2(month)}-${pad2(day)}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}`;
+        }
+    }
     const str = String(value).trim();
     if (!str) return null;
     const match = str.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})/);

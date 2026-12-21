@@ -83,6 +83,62 @@ describe('buildOwlcmsSessionsMap', () => {
             }
         });
     });
+
+    test('formats Java LocalDateTime arrays (5- and 7-element) to YYYY-MM-DDTHH:mm:ss and sorts chronologically', () => {
+        const rawLinkRows = [
+            {
+                owlcms_meet_id: 4,
+                owlcms_sessions: [
+                    {
+                        name: 'Oct Session',
+                        platformName: 'A',
+                        weighInTime: [2026, 10, 1, 7, 5],
+                        competitionTime: [2026, 10, 1, 9, 5],
+                        firstSnatchTime: [2026, 10, 1, 9, 13, 4, 123000000],
+                        lastCJDecisionTime: [2026, 10, 1, 10, 40, 2, 987000000]
+                    },
+                    {
+                        name: 'M55/60',
+                        platformName: 'A',
+                        weighInTime: [2026, 8, 26, 16, 0],
+                        competitionTime: [2026, 8, 26, 18, 0],
+                        firstSnatchTime: [2026, 8, 26, 18, 13, 56, 916188000],
+                        lastCJDecisionTime: [2026, 8, 26, 19, 39, 26, 876045000]
+                    },
+                    {
+                        name: 'Morning',
+                        platformName: 'A',
+                        weighInTime: [2026, 8, 26, 8, 0],
+                        competitionTime: [2026, 8, 26, 10, 0]
+                    }
+                ]
+            }
+        ];
+
+        const referenced = new Map([['4', new Set(['M55/60', 'Oct Session'])]]);
+        const result = buildOwlcmsSessionsMap(rawLinkRows, referenced);
+
+        expect(result).toEqual({
+            '4': {
+                'M55/60': {
+                    session_number: 2,
+                    platform_name: 'A',
+                    weigh_in_time: '2026-08-26T16:00:00',
+                    competition_time: '2026-08-26T18:00:00',
+                    first_snatch_time: '2026-08-26T18:13:56',
+                    last_cj_decision_time: '2026-08-26T19:39:26'
+                },
+                'Oct Session': {
+                    session_number: 3,
+                    platform_name: 'A',
+                    weigh_in_time: '2026-10-01T07:05:00',
+                    competition_time: '2026-10-01T09:05:00',
+                    first_snatch_time: '2026-10-01T09:13:04',
+                    last_cj_decision_time: '2026-10-01T10:40:02'
+                }
+            }
+        });
+    });
 });
 
 describe('enrichResultsWithConfirmedOwlcms', () => {
