@@ -1,109 +1,63 @@
-/**
- * Conservative Historical Backfill: OWLCMS Host Subdivisions
- *
- * Reverse-geocodes published owlcms_meets rows that have verified latitude and
- * longitude coordinates via OpenStreetMap (OSM) Nominatim (zoom=10, addressdetails=1)
- * to populate host_subdivision_code (ISO 3166-2) and host_subdivision_name.
- *
- * Policy:
- *   - Only processes meets with non-null latitude & longitude and NULL
- *     host_subdivision_code.
- *   - Verifies resolved country matches host_country_code before writing.
- *   - Records provenance in geography_inference.subdivision_backfill.
- *   - Leaves meets without verified coordinates or without a verified match NULL.
- *
- * Usage:
- *   node scripts/production/backfill-owlcms-host-subdivisions.js [--dry-run]
- */
+'use strict';
 
-require('dotenv').config();
-const { createClient } = require('@supabase/supabase-js');
-const {
-    reverseGeocodeSubdivision,
-    IOC_TO_ISO2_MAP
-} = require('./owlcms-geocoder.js');
+// Preview by default. Only --apply enables database updates.
+const { publishedMeets, resolveSubdivision, saveIfUnchanged } = require('./lib/owlcms-host-subdivision');
 
-const dryRun = process.argv.includes('--dry-run');
-
-function getSupabaseClient() {
-    const url = process.env.SUPABASE_URL;
-    const key = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
-    if (!url || !key) {
-        throw new Error('Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in environment');
-    }
-    return createClient(url, key);
+function count(table, row) {
+    const country = row.host_country_code || row.country || 'unknown';
+    const totals = table[country] ??= { both: 0, name_only: 0, code_only: 0, neither: 0 };
+    const name = row.host_subdivision_name?.trim();
+    const code = row.host_subdivision_code?.trim();
+    totals[name ? (code ? 'both' : 'name_only') : (code ? 'code_only' : 'neither')]++;
 }
 
-async function main() {
-    const sb = getSupabaseClient();
-    const { data: meets, error } = await sb
-        .from('owlcms_meets')
-        .select('meet_id, meet_name, host_country_code, city, latitude, longitude, host_subdivision_code, host_subdivision_name, geography_inference')
-        .eq('status', 'published')
-        .not('latitude', 'is', null)
-        .not('longitude', 'is', null)
-        .is('host_subdivision_code', null)
-        .order('meet_id', { ascending: true });
-
-    if (error) {
-        console.error('[BACKFILL_SUBDIVISIONS] Query failed:', error.message);
-        process.exit(1);
-    }
-
-    console.log(`[BACKFILL_SUBDIVISIONS] Eligible published meets: ${meets.length} (dryRun=${dryRun})`);
-
-    let updated = 0;
-    let skipped = 0;
-
-    for (const meet of meets) {
-        const expectedIso2 = meet.host_country_code ? IOC_TO_ISO2_MAP[meet.host_country_code] : null;
-        const result = await reverseGeocodeSubdivision(meet.latitude, meet.longitude, expectedIso2);
-
-        if (!result || (!result.subdivision_code && !result.subdivision_name)) {
-            console.log(`[BACKFILL_SUBDIVISIONS] Meet ${meet.meet_id} (${meet.meet_name}): no verified subdivision match`);
-            skipped++;
-            continue;
+async function backfill(db, apply = false, reverse) {
+    const before = Object.create(null);
+    const after = Object.create(null);
+    let changed = 0;
+    let failed = 0;
+    for await (const row of publishedMeets(db)) {
+        count(before, row);
+        const { reason, patch, duration_ms } = await resolveSubdivision(row, reverse);
+        if (reason !== 'complete') {
+            console.log(row.meet_id, reason, patch.host_subdivision_name, patch.host_subdivision_code, duration_ms, 'ms');
         }
-
-        console.log(
-            `[BACKFILL_SUBDIVISIONS] Meet ${meet.meet_id} (${meet.city || 'unknown city'}): ` +
-            `${result.subdivision_code || 'null'} | ${result.subdivision_name || 'null'}`
-        );
-
-        if (!dryRun) {
-            const nextInference = Object.assign({}, meet.geography_inference || {}, {
-                subdivision_backfill: {
-                    backfilled_at: new Date().toISOString(),
-                    provider: result.provider,
-                    country_code: result.country_code,
-                    subdivision_code: result.subdivision_code,
-                    subdivision_name: result.subdivision_name,
-                    display_name: result.display_name
+        if (reason === 'resolved') {
+            try {
+                if (!apply || await saveIfUnchanged(db, row, patch)) {
+                    changed++;
+                } else {
+                    failed++;
+                    console.warn('Concurrent change, skipped', row.meet_id);
                 }
-            });
-
-            const { error: updErr } = await sb
-                .from('owlcms_meets')
-                .update({
-                    host_subdivision_code: result.subdivision_code,
-                    host_subdivision_name: result.subdivision_name,
-                    geography_inference: nextInference
-                })
-                .eq('meet_id', meet.meet_id);
-
-            if (updErr) {
-                console.error(`[BACKFILL_SUBDIVISIONS] Failed to update meet ${meet.meet_id}: ${updErr.message}`);
-                skipped++;
-                continue;
+            } catch (error) {
+                failed++;
+                console.error('Write failed', row.meet_id, error.message);
             }
         }
-        updated++;
+        if (!apply) count(after, { ...row, ...patch });
     }
-
-    console.log(`[BACKFILL_SUBDIVISIONS] Done. updated=${updated}, skipped=${skipped}, dryRun=${dryRun}`);
+    if (apply) {
+        for await (const row of publishedMeets(db)) count(after, row);
+    }
+    return { before, [apply ? 'after' : 'projected']: after, [apply ? 'updated' : 'proposed']: changed, failed };
 }
 
-main().catch((err) => {
-    console.error('[BACKFILL_SUBDIVISIONS] Fatal:', err);
-    process.exit(1);
+async function main(args) {
+    if (args.length > 1 || (args.length && !['--apply', '--dry-run'].includes(args[0]))) {
+        throw new Error('Expected --dry-run (default) or --apply');
+    }
+    require('dotenv').config();
+    const db = require('@supabase/supabase-js').createClient(process.env.SUPABASE_URL,
+        process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY);
+    const report = await backfill(db, args[0] === '--apply');
+    console.log(JSON.stringify(report, null, 2));
+    if (report.failed) process.exitCode = 1;
+}
+
+if (require.main === module) main(process.argv.slice(2)).catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
 });
+
+module.exports = { backfill };

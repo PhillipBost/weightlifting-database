@@ -31,6 +31,7 @@ const { promisify } = require('util');
 const gzipAsync = promisify(zlib.gzip);
 const { resolveOrDiscoverFederation, searchFederations } = require('./federation-resolver.js');
 const { geocodeOwlcmsMeet, normalizeToIocCountryCode } = require('./owlcms-geocoder.js');
+const { resolveSubdivision } = require('./lib/owlcms-host-subdivision');
 const { enqueueAthleteEvaluations, CORE_FEDERATION_UUIDS } = require('./lib/athlete-evaluator-engine.js');
 
 /**
@@ -715,8 +716,8 @@ async function importOwlcmsJson(data, options = {}) {
         latitude: latitude,
         longitude: longitude,
         host_country_code: hostCountry.adopted_code,
-        host_subdivision_code: (geocodeInfo && geocodeInfo.subdivision_code) || null,
-        host_subdivision_name: (geocodeInfo && geocodeInfo.subdivision_name) || null,
+        host_subdivision_code: null,
+        host_subdivision_name: null,
         organizer: organizer,
         organizer_federation_id: organizerCandidate.adopted_id,
         federation_id: federationId,
@@ -778,6 +779,10 @@ async function importOwlcmsJson(data, options = {}) {
         };
     }
     
+    const subdivision = await resolveSubdivision(meetRow);
+    Object.assign(meetRow, subdivision.patch);
+    console.log('[OWLCMS_IMPORTER] Subdivision', subdivision.reason, subdivision.duration_ms, 'ms');
+
     // 3. Insert Meet into public.owlcms_meets
     const { data: insertedMeet, error: meetError } = await supabase
         .from('owlcms_meets')

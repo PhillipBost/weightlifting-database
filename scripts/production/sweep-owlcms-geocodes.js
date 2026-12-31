@@ -5,6 +5,7 @@
  * Identifies any Open Weightlifting Competition Management System (OWLCMS) meet records
  * missing latitude/longitude coordinates and resolves them using the cascading
  * geocoder (Photon primary, OpenStreetMap Nominatim fallback).
+ * Checks missing host subdivisions even when coordinates are present.
  * Also synchronizes missing country codes on results from lifters.
  * 
  * Safe to run anytime, idempotent.
@@ -50,80 +51,39 @@ function parseArgs() {
 async function sweep(options = {}) {
     const meetId = options.meetId || parseArgs().targetMeetId;
 
-    if (meetId) {
-        console.log(`[SWEEP] Targeted geocoding initiated for meet_id ${meetId}...`);
-    } else {
-        console.log('[SWEEP] Batch sweep initiated: checking for owlcms meets with missing coordinates...');
-    }
-
-    let query = supabase
-        .from('owlcms_meets')
-        .select('meet_id, meet_name, city, country, venue, host_country_code, raw_payload');
-
-    if (meetId) {
-        query = query.eq('meet_id', meetId);
-    } else {
-        query = query.or('latitude.is.null,longitude.is.null');
-    }
-
-    const { data: meets, error } = await query.order('meet_id', { ascending: true });
-
-    if (error) {
-        console.error('[SWEEP] Error querying un-geocoded meets:', error.message);
-        return;
-    }
-
-    if (!meets || meets.length === 0) {
-        if (meetId) {
-            console.log(`[SWEEP] Meet ${meetId} not found or already verified.`);
-        } else {
-            console.log('[SWEEP] All owlcms meets currently possess valid coordinates.');
-        }
-    } else {
-        console.log(`[SWEEP] Processing ${meets.length} meet(s) for geocoding...`);
-
-        for (const meet of meets) {
-            console.log(`[SWEEP] Processing meet ${meet.meet_id}: "${meet.meet_name}"...`);
-            const rawComp = (meet.raw_payload && meet.raw_payload.competition) ? meet.raw_payload.competition : {};
-
-            try {
+    const { publishedMeets, coordinates, resolveSubdivision, saveIfUnchanged } = require('./lib/owlcms-host-subdivision');
+    for await (const meet of publishedMeets(supabase, meetId, true)) {
+        const patch = {};
+        try {
+            if (!coordinates(meet)) {
+                const rawComp = { competitionCity: meet.rawCity, competitionSite: meet.rawVenue };
                 const geo = await geocodeOwlcmsMeet({
                     venue: meet.venue || rawComp.competitionSite,
                     city: meet.city || rawComp.competitionCity,
                     country: meet.host_country_code || meet.country,
                     rawComp
                 });
-
-                if (geo && geo.latitude != null && geo.longitude != null) {
-                    const updatePayload = {
-                        latitude: geo.latitude,
-                        longitude: geo.longitude,
-                        updated_at: new Date().toISOString()
-                    };
-
-                    if (!meet.country && geo.country_name) {
-                        updatePayload.country = geo.country_name;
-                    }
-                    if (!meet.host_country_code && geo.ioc_country_code) {
-                        updatePayload.host_country_code = geo.ioc_country_code;
-                    }
-
-                    const { error: updateErr } = await supabase
-                        .from('owlcms_meets')
-                        .update(updatePayload)
-                        .eq('meet_id', meet.meet_id);
-
-                    if (updateErr) {
-                        console.error(`[SWEEP] Failed to update meet ${meet.meet_id}: ${updateErr.message}`);
-                    } else {
-                        console.log(`[SWEEP] ✓ Updated meet ${meet.meet_id}: [${geo.latitude}, ${geo.longitude}] (${geo.provider || 'geocoder'}: "${geo.display_name}")`);
-                    }
-                } else {
-                    console.warn(`[SWEEP] ⚠️ Could not resolve coordinates for meet ${meet.meet_id}`);
+                if (geo && coordinates(geo) &&
+                    (meet.latitude == null || Number(meet.latitude) === Number(geo.latitude)) &&
+                    (meet.longitude == null || Number(meet.longitude) === Number(geo.longitude))) {
+                    if (meet.latitude == null) patch.latitude = geo.latitude;
+                    if (meet.longitude == null) patch.longitude = geo.longitude;
+                    if (!meet.country && geo.country_name) patch.country = geo.country_name;
+                    if (!meet.host_country_code && geo.ioc_country_code) patch.host_country_code = geo.ioc_country_code;
                 }
-            } catch (err) {
-                console.error(`[SWEEP] Error geocoding meet ${meet.meet_id}:`, err.message);
             }
+            // Country inferred by this search is not independent host evidence.
+            const outcome = await resolveSubdivision({
+                ...meet, latitude: patch.latitude ?? meet.latitude, longitude: patch.longitude ?? meet.longitude
+            });
+            Object.assign(patch, outcome.patch);
+            if (Object.keys(patch).length && !await saveIfUnchanged(supabase, meet, patch)) {
+                console.warn('[SWEEP] Concurrent change, skipped meet', meet.meet_id);
+            } else if (outcome.reason !== 'complete') {
+                console.log('[SWEEP] Subdivision', meet.meet_id, outcome.reason, outcome.duration_ms, 'ms');
+            }
+        } catch (err) {
+            console.error('[SWEEP] Geography error for meet', meet.meet_id, err.message);
         }
     }
 

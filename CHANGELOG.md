@@ -2,6 +2,10 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2026-12-30 (Eastern Standard Time)
+
+- Open Weightlifting Competition Management System (OWLCMS) imports and post-publication geography sweeps now share host subdivision verification. The historical tool previews by default, reports coverage by country, and checks for concurrent corrections before filling missing values. Organization and competition scope do not determine physical location.
+
 ## [Added] - 2026-12-20 (Eastern Standard Time)
 
 - **Symmetric Transitive `linked_federation_meets` & Direct USA Weightlifting (USAW) ↔ International Weightlifting Federation (IWF) Meet Overlap Linker (`scripts/production/assembler.js`, `scripts/production/link-usaw-iwf-meets.js`, `scripts/production/link-new-usaw-athletes.js`, `scripts/production/link-new-iwf-athletes.js`)**:
