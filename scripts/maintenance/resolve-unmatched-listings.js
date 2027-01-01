@@ -9,6 +9,8 @@
 
 require('dotenv').config();
 const { createClient } = require('@supabase/supabase-js');
+const { dateIssue } = require('../geographic/lib/meet-geography-validation');
+const { createMeetIngestion, readPages, guardValues } = require('../geographic/meet-geography-reconciler');
 
 const supabase = createClient(
     process.env.SUPABASE_URL,
@@ -16,20 +18,14 @@ const supabase = createClient(
 );
 
 async function resolveUnmatched() {
+    const ingest = createMeetIngestion(supabase);
     console.log("🔍 Finding unmatched meet listings...");
 
     // 1. Get all unmatched listings
     // We only need ones that have a start_date, because if they don't, we can't reliably match anyway
-    const { data: unmatched, error: fetchErr } = await supabase
-        .from('usaw_meet_listings')
-        .select('listing_id, meet_name, start_date')
-        .eq('meet_match_status', 'unmatched')
-        .not('start_date', 'is', null);
-
-    if (fetchErr) {
-        console.error("❌ Error fetching unmatched listings:", fetchErr.message);
-        process.exit(1);
-    }
+    const unmatched = await readPages(supabase, 'usaw_meet_listings', 'listing_id',
+        'listing_id,meet_name,start_date,end_date,event_date', query => query.eq('meet_match_status', 'unmatched')
+            .is('meet_id', null).not('start_date', 'is', null));
 
     if (!unmatched || unmatched.length === 0) {
         console.log("✅ No unmatched listings found.");
@@ -41,13 +37,16 @@ async function resolveUnmatched() {
     let matchCount = 0;
 
     for (const listing of unmatched) {
-        // Query the usaw_meets table exactly like the scraper does
+        if (dateIssue(listing)) {
+            console.warn('Listing date held for review: ' + listing.listing_id);
+            continue;
+        }
         const { data: match, error: matchErr } = await supabase
             .from('usaw_meets')
             .select('meet_id')
             .eq('Meet', listing.meet_name)
             .eq('Date', listing.start_date)
-            .limit(1)
+            .limit(2)
             .maybeSingle();
 
         if (matchErr) {
@@ -58,18 +57,24 @@ async function resolveUnmatched() {
         if (match && match.meet_id) {
             console.log(`  🔗 Matched: "${listing.meet_name}" -> Meet ID ${match.meet_id}`);
 
-            const { error: updateErr } = await supabase
+            const { data: linked, error: updateErr } = await guardValues(supabase
                 .from('usaw_meet_listings')
                 .update({
                     meet_match_status: 'matched',
                     meet_id: match.meet_id
                 })
-                .eq('listing_id', listing.listing_id);
+                .eq('listing_id', listing.listing_id)
+                .eq('meet_match_status', 'unmatched')
+                .eq('meet_name', listing.meet_name)
+                .eq('start_date', listing.start_date)
+                .is('meet_id', null), listing, ['event_date', 'end_date'])
+                .select('listing_id').maybeSingle();
 
             if (updateErr) {
                 console.error(`  ❌ Error updating listing ${listing.listing_id}:`, updateErr.message);
-            } else {
+            } else if (linked) {
                 matchCount++;
+                await ingest(match.meet_id);
             }
         }
     }

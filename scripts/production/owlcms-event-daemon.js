@@ -17,7 +17,7 @@ require('dotenv').config();
 const { Client, Pool } = require('pg');
 const { runPipeline } = require('./run-owlcms-pipeline');
 const { generateAthlete } = require('./assembler');
-const { drainMeetShardQueue } = require('./lib/meet-shard-refresh');
+const { drainMeetShardQueue, startMeetShardRetryPoll } = require('./lib/meet-shard-refresh');
 const {
     drainQueuedCrossFederationRuns,
     recoverStaleRunningDrainRuns
@@ -57,6 +57,7 @@ let pendingAdminScriptsQueued = false;
 let pool = null;
 let activeClient = null;
 let isShuttingDown = false;
+let meetRetryTimer = null;
 
 function getPgConfig() {
     if (process.env.DATABASE_URL) {
@@ -169,7 +170,7 @@ function triggerDebouncedShardDrain() {
  * Drain the meet shard outbox queue atomically
  */
 async function runMeetShardDrain() {
-    if (!pool) return;
+    if (!pool || isShuttingDown) return;
 
     if (isDrainingMeetQueue) {
         pendingMeetDrainQueued = true;
@@ -322,6 +323,7 @@ function triggerDebouncedAdminScriptQueue() {
  * Main daemon startup and listener loop
  */
 async function startDaemon() {
+    if (isShuttingDown) return;
     const config = getPgConfig();
 
     // Initialize shared connection pool once for queries and shard compilation
@@ -337,6 +339,7 @@ async function startDaemon() {
         });
     }
 
+    meetRetryTimer ??= startMeetShardRetryPoll(runMeetShardDrain);
     const client = new Client(config);
     activeClient = client;
 
@@ -414,6 +417,7 @@ const shutdown = async () => {
     if (pipelineDebounceTimer) clearTimeout(pipelineDebounceTimer);
     if (shardDebounceTimer) clearTimeout(shardDebounceTimer);
     if (meetShardDebounceTimer) clearTimeout(meetShardDebounceTimer);
+    clearInterval(meetRetryTimer);
     if (crossFedDrainDebounceTimer) clearTimeout(crossFedDrainDebounceTimer);
     if (adminScriptDebounceTimer) clearTimeout(adminScriptDebounceTimer);
     if (activeClient) {

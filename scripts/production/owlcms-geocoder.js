@@ -7,10 +7,8 @@
  *      OpenStreetMap (OSM) data with GeoJSON geometry and Point of Interest (POI) resolution.
  *   2. Fallback Engine: OpenStreetMap (OSM) Nominatim API with 1.1s rate limiting.
  * 
- * Implements cascading address resolution:
- *   - Query 1 (Composite): "{venue}, {city}"
- *   - Query 2 (Primary Address): Street address extracted from compound venue + city
- *   - Query 3 (City + Country fallback): "{city}, {country_name}"
+ * Both providers receive the same venue, municipality and host evidence.
+ * City-only and country-only points are unsuitable as venue coordinates.
  * 
  * Provides canonical International Olympic Committee (IOC) and International
  * Organization for Standardization (ISO) 3166-1 alpha-2 country validation.
@@ -225,7 +223,7 @@ async function queryNominatim(query) {
     await throttleNominatim();
 
     return new Promise((resolve) => {
-        const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(cleanQuery)}&format=json&addressdetails=1&limit=1`;
+        const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(cleanQuery)}&format=json&addressdetails=1&limit=2`;
 
         const req = https.get(url, {
             headers: {
@@ -254,6 +252,7 @@ async function queryNominatim(query) {
                                 latitude: lat,
                                 longitude: lon,
                                 display_name: results[0].display_name,
+                                address: addr, name: results[0].name, ambiguous: results.length > 1,
                                 country_code: (addr.country_code || '').toUpperCase(),
                                 country_name: addr.country || '',
                                 subdivision_code: addr['ISO3166-2-lvl4'] || addr['ISO3166-2-lvl3'] || null,
@@ -303,179 +302,54 @@ function extractStreetAddress(venue) {
     return match || parts[parts.length - 1];
 }
 
-/**
- * Geocode an owlcms meet location using cascading multi-engine strategy
- * 
- * Cascading Resolution Strategy:
- *   - Query 1 (Composite): "{venue}, {city}"
- *   - Query 2 (Primary Address): If venue contains commas, split to extract street address + city
- *   - Query 3 (City + Country fallback): "{city}, {country_name}"
- *   - Inverted Site/City fallback: for international meets where country was parsed into city
- * 
- * Validation:
- *   - Verifies resolved country matches host_country_code (e.g. AU / AUS).
- *   - Extracts latitude and longitude from feature geometry ([lng, lat]).
- * 
- * @param {Object} location - Location components
- * @param {string} [location.venue] - Venue / competitionSite free text
- * @param {string} [location.city] - City / competitionCity
- * @param {string} [location.country] - Country name or IOC country code
- * @param {Object} [location.rawComp] - Raw competition object
- * @returns {Promise<Object|null>} - Geocoded point or null
- */
-async function geocodeOwlcmsMeet(location = {}) {
-    const venue = (location.venue || '').trim();
-    const city = (location.city || '').trim();
-    const rawCountry = (location.country || '').trim();
-    const rawComp = location.rawComp || {};
+// Require a municipality AND venue match. A search hit in the same country
+// can still be hundreds of kilometres away, even within the same province.
+const foldLocation = text => String(text ?? '').normalize('NFD').replace(/\p{M}/gu, '')
+    .toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 
-    const compCity = (rawComp.competitionCity || '').trim();
-    const compSite = (rawComp.competitionSite || '').trim();
-
-    // Canonicalize host country parameters
-    const hostIoc = normalizeToIocCountryCode(rawCountry);
-    const expectedIso2 = hostIoc ? IOC_TO_ISO2_MAP[hostIoc] : null;
-    const countryName = (hostIoc && IOC_TO_COUNTRY_NAME[hostIoc])
-        ? IOC_TO_COUNTRY_NAME[hostIoc]
-        : (rawCountry.length > 3 ? rawCountry : '');
-
-    const candidateQueries = [];
-
-    // Query 1 (Composite): "{venue}, {city}"
-    if (venue && city && venue.toLowerCase() !== city.toLowerCase()) {
-        candidateQueries.push({
-            query: `${venue}, ${city}`,
-            strategy: 'composite_venue_city'
-        });
+function matchesVenue(location, point) {
+    const a = point.address;
+    if (!a || !Number.isFinite(point.latitude) || !Number.isFinite(point.longitude) ||
+        Math.abs(point.latitude)>90 || Math.abs(point.longitude)>180) return false;
+    const same = (x,y) => Boolean(foldLocation(x)) && foldLocation(x) === foldLocation(y);
+    if (!same(location.city, a.city || a.town || a.village || a.municipality)) return false;
+    if (location.subdivision && !same(location.subdivision, point.subdivision_name)) return false;
+    if (location.postalCode && !same(location.postalCode,a.postcode)) return false;
+    const street = location.venue.split(',').map(s => s.trim()).find(s => /^\d+\s/.test(s));
+    if (street) {
+        const road = s => String(s || '').replace(/\b(?:bd|boul|blvd)\b\.?/gi,'boulevard')
+            .replace(/\bst\b\.?$/i,'street');
+        return same(road(street),road([a.housenumber || a.house_number, a.street || a.road].join(' ')));
     }
+    return same(location.venue.split(',')[0], point.name) && !same(point.name, location.city);
+}
 
-    // Query 2 (Primary Address): If venue contains commas, split to extract street address + city
-    const streetAddress = extractStreetAddress(venue);
-    if (streetAddress && city && streetAddress.toLowerCase() !== venue.toLowerCase()) {
-        candidateQueries.push({
-            query: `${streetAddress}, ${city}`,
-            strategy: 'primary_street_address_city'
-        });
+async function geocodeOwlcmsMeet(location = {}, photon = queryPhoton, nominatim = queryNominatim) {
+    const host = normalizeToIocCountryCode(location.country);
+    const expected = IOC_TO_ISO2_MAP[host];
+    if (!expected || !location.city?.trim() || !location.venue?.trim()) return null;
+    const query = [location.venue, location.city, location.subdivision, location.postalCode,
+        IOC_TO_COUNTRY_NAME[host] || host].filter(Boolean).join(', ');
+    const verified = p => p.country_code === expected && matchesVenue(location,p);
+    let features;
+    try { features = await photon(query); } catch { features = []; }
+    const points = (features || []).map(f => {
+        const a = f.properties || {};
+        const [longitude, latitude] = f.geometry?.coordinates || [];
+        return { latitude, longitude, address:a, name:a.name, provider:'photon',
+            display_name:[a.name,a.street,a.city,a.country].filter(Boolean).join(', '),
+            country_code:a.countrycode?.toUpperCase(), country_name:a.country,
+            subdivision_code:null, subdivision_name:a.state || null };
+    }).filter(verified);
+    if (points.length > 1) return null;
+    let match = points[0];
+    if (!match) {
+        const result = await nominatim(query);
+        if (!result || result.ambiguous || !verified(result)) return null;
+        match = { ...result, provider:'nominatim' };
     }
-
-    // Inverted city/country detection for international meets
-    if (compSite && compCity && compSite.toLowerCase() !== compCity.toLowerCase()) {
-        candidateQueries.push({
-            query: `${compSite}, ${compCity}`,
-            strategy: 'site_city_pair'
-        });
-    }
-
-    // Query 3 (City + Country fallback): "{city}, {country_name}"
-    if (city && countryName && city.toLowerCase() !== countryName.toLowerCase()) {
-        candidateQueries.push({
-            query: `${city}, ${countryName}`,
-            strategy: 'city_country'
-        });
-    }
-
-    // Secondary Fallbacks:
-    if (venue && countryName && venue.toLowerCase() !== countryName.toLowerCase()) {
-        candidateQueries.push({
-            query: `${venue}, ${countryName}`,
-            strategy: 'venue_country'
-        });
-    }
-
-    if (city) {
-        candidateQueries.push({
-            query: city,
-            strategy: 'city_only'
-        });
-    }
-
-    if (venue && venue.length > 5) {
-        candidateQueries.push({
-            query: venue,
-            strategy: 'venue_only'
-        });
-    }
-
-    // Deduplicate candidate queries
-    const seenQueries = new Set();
-    const uniqueCandidates = [];
-    for (const item of candidateQueries) {
-        const norm = item.query.toLowerCase();
-        if (!seenQueries.has(norm)) {
-            seenQueries.add(norm);
-            uniqueCandidates.push(item);
-        }
-    }
-
-    // Execute candidates in priority order
-    for (const cand of uniqueCandidates) {
-        try {
-            // 1. Try Primary Engine: Photon (komoot.io)
-            const photonFeatures = await queryPhoton(cand.query);
-            if (photonFeatures && photonFeatures.length > 0) {
-                for (const f of photonFeatures) {
-                    if (!f.geometry || !Array.isArray(f.geometry.coordinates)) continue;
-                    const [lng, lat] = f.geometry.coordinates;
-                    if (isNaN(lat) || isNaN(lng)) continue;
-
-                    const fIso2 = (f.properties.countrycode || '').toUpperCase();
-                    const fCountry = f.properties.country || '';
-
-                    // Validate country against expectedIso2 if available
-                    if (expectedIso2 && fIso2 && fIso2 !== expectedIso2) {
-                        continue;
-                    }
-
-                    const displayName = [f.properties.name, f.properties.street, f.properties.city, fCountry]
-                        .filter(Boolean)
-                        .join(', ');
-
-                    console.log(`[OWLCMS_GEOCODER] Photon geocoded "${cand.query}" (${cand.strategy}): [${lat.toFixed(6)}, ${lng.toFixed(6)}]`);
-                    return {
-                        latitude: lat,
-                        longitude: lng,
-                        display_name: displayName || cand.query,
-                        strategy_used: cand.strategy,
-                        query_used: cand.query,
-                        provider: 'photon',
-                        country_code: fIso2,
-                        country_name: fCountry,
-                        ioc_country_code: hostIoc || (fIso2 ? ISO2_TO_IOC_MAP[fIso2] : null),
-                        subdivision_code: null,
-                        subdivision_name: f.properties.state || null
-                    };
-                }
-            }
-
-            // 2. Try Fallback Engine: OpenStreetMap Nominatim
-            const nomResult = await queryNominatim(cand.query);
-            if (nomResult) {
-                // Validate country against expectedIso2 if available
-                if (expectedIso2 && nomResult.country_code && nomResult.country_code !== expectedIso2) {
-                    continue;
-                }
-
-                console.log(`[OWLCMS_GEOCODER] Nominatim geocoded "${cand.query}" (${cand.strategy}): [${nomResult.latitude.toFixed(6)}, ${nomResult.longitude.toFixed(6)}]`);
-                return {
-                    latitude: nomResult.latitude,
-                    longitude: nomResult.longitude,
-                    display_name: nomResult.display_name,
-                    strategy_used: cand.strategy,
-                    query_used: cand.query,
-                    provider: 'nominatim',
-                    country_code: nomResult.country_code,
-                    country_name: nomResult.country_name,
-                    ioc_country_code: hostIoc || (nomResult.country_code ? ISO2_TO_IOC_MAP[nomResult.country_code] : null),
-                    subdivision_code: nomResult.subdivision_code || null,
-                    subdivision_name: nomResult.subdivision_name || null
-                };
-            }
-        } catch (err) {
-            console.warn(`[OWLCMS_GEOCODER] Candidate error for "${cand.query}": ${err.message}`);
-        }
-    }
-
-    return null;
+    const { address, name, ambiguous, ...geography } = match;
+    return { ...geography, query_used:query, strategy_used:'composite_venue_city', ioc_country_code:host };
 }
 
 /**

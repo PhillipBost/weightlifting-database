@@ -3,7 +3,9 @@ const fs = require('fs');
 const { createClient } = require('@supabase/supabase-js');
 const { assignWSOGeography } = require('./wso-assignment-engine');
 const { validateWSOAssignment, preventContamination } = require('./wso-validation-engine');
-const { parseAddressIntelligently } = require('./fix-address-parsing');
+const { dateIssue, geocoderIssue, venue } = require('./lib/meet-geography-validation');
+const { parseLocation } = require('./lib/meet-geography-normalizer');
+const { createMeetIngestion, enrichListing, protectedMeet, canFillElevation } = require('./meet-geography-reconciler');
 
 // Initialize Supabase client
 const supabase = createClient(
@@ -24,17 +26,6 @@ function log(message) {
     fs.appendFileSync(LOG_FILE, logMessage);
 }
 
-function parseAddress(rawAddress) {
-    const parsed = parseAddressIntelligently(rawAddress);
-    return {
-        address: rawAddress,
-        street_address: parsed.street_address,
-        city: parsed.city,
-        state: parsed.state,
-        zip_code: parsed.zip_code,
-        country: parsed.country
-    };
-}
 
 function removeSuiteInfo(address) {
     if (!address || typeof address !== 'string') return address;
@@ -172,6 +163,7 @@ async function geocodeAddress(rawAddress) {
                         latitude: lat,
                         longitude: lng,
                         display_name: result.display_name,
+                        address_details: result.address,
                         precision_score: precision,
                         state_extracted: extractedState,
                         state_from_address: stateOnly,
@@ -218,16 +210,6 @@ function calculateAddressPrecision(address, displayName) {
     return Math.max(0, score);
 }
 
-async function updateMeetListingWithGeocode(listingId, geocodeData) {
-    try {
-        const { error } = await supabase.from('usaw_meet_listings').update(geocodeData).eq('listing_id', listingId);
-        if (error) throw new Error(error.message);
-        return true;
-    } catch (error) {
-        log(`  ❌ Database update failed for listing_id ${listingId}: ${error.message}`);
-        return false;
-    }
-}
 
 function shouldUpdateGeocode(listing) {
     if (!listing.latitude || !listing.longitude || listing.geocode_success === null) {
@@ -253,7 +235,8 @@ async function getListingsNeedingGeocode() {
         while (true) {
             const { data, error } = await supabase
                 .from('usaw_meet_listings')
-                .select('listing_id, meet_name, address, latitude, longitude, geocode_success, geocode_precision_score, geocode_display_name, event_date')
+                .select('*')
+                .order('listing_id')
                 .not('address', 'is', null)
                 .neq('address', '')
                 .or(process.argv.includes('--retry-low-precision')
@@ -276,22 +259,50 @@ async function getListingsNeedingGeocode() {
 async function geocodeAndImport() {
     try {
         log('🌍 Starting geocoding and import process for meet listings...');
+        const ingest = createMeetIngestion(supabase, log);
+        const retry = process.argv.includes('--retry-low-precision');
+        const update = (listing, values) => enrichListing(supabase, listing, values, ingest, retry);
         const listingsNeedingGeocode = await getListingsNeedingGeocode();
         if (listingsNeedingGeocode.length === 0) return;
 
         for (let i = 0; i < listingsNeedingGeocode.length; i++) {
             const listing = listingsNeedingGeocode[i];
+            if (protectedMeet(listing)) {
+                if (canFillElevation(listing)) {
+                    const elevation = await fetchElevation(listing.latitude, listing.longitude);
+                    if (elevation.success) await update(listing, {
+                        elevation_meters: elevation.elevation, elevation_source: elevation.source,
+                        elevation_fetched_at: new Date().toISOString()
+                    });
+                }
+                continue;
+            }
+            const place = venue(listing);
+            if (dateIssue(listing) || place.issue || !place.street_address || !place.city || !place.state) {
+                log('Venue or date unresolved, skipping geocode for ' + listing.listing_id);
+                await update(listing, {});
+                continue;
+            }
+            if (!retry && (listing.latitude != null || listing.longitude != null)) {
+                await update(listing, {});
+                continue;
+            }
             log(`\n🔄 Processing: ${listing.meet_name} (listing_id: ${listing.listing_id})`);
 
             if (isInternationalEvent(listing.meet_name)) {
                 log(`  🌍 International event detected - skipping WSO assignment`);
                 const geocodeResult = await geocodeAddress(listing.address);
+                const issue = geocoderIssue(listing, geocodeResult);
+                if (issue) {
+                    log('Geocode held for review: ' + listing.listing_id + ' ' + issue);
+                    await sleep(NOMINATIM_DELAY);
+                    continue;
+                }
                 if (geocodeResult.success) {
                     const elevationResult = await fetchElevation(geocodeResult.latitude, geocodeResult.longitude);
-                    await updateMeetListingWithGeocode(listing.listing_id, {
+                    await update(listing, {
                         latitude: geocodeResult.latitude,
                         longitude: geocodeResult.longitude,
-                        state: geocodeResult.state_extracted || null,
                         geocode_display_name: geocodeResult.display_name,
                         geocode_precision_score: geocodeResult.precision_score,
                         geocode_success: true,
@@ -300,6 +311,8 @@ async function geocodeAndImport() {
                         elevation_source: elevationResult.success ? elevationResult.source : null,
                         elevation_fetched_at: elevationResult.success ? new Date().toISOString() : null
                     });
+                } else {
+                    await update(listing, {});
                 }
                 await sleep(NOMINATIM_DELAY);
                 continue;
@@ -308,8 +321,14 @@ async function geocodeAndImport() {
             const shouldUpdate = shouldUpdateGeocode(listing);
             if (!shouldUpdate.update) continue;
 
-            const addressComponents = parseAddress(listing.address);
+            const addressComponents = parseLocation(listing.address) || {};
             const geocodeResult = await geocodeAddress(listing.address);
+            const issue = geocoderIssue(listing, geocodeResult);
+            if (issue) {
+                log('Geocode held for review: ' + listing.listing_id + ' ' + issue);
+                await sleep(NOMINATIM_DELAY);
+                continue;
+            }
 
             let wsoGeography = null;
             if (geocodeResult.success) {
@@ -353,10 +372,8 @@ async function geocodeAndImport() {
             }
 
             const updateData = {
-                ...addressComponents,
                 latitude: geocodeResult.success ? geocodeResult.latitude : null,
                 longitude: geocodeResult.success ? geocodeResult.longitude : null,
-                state: geocodeResult.success && geocodeResult.state_extracted ? geocodeResult.state_extracted : addressComponents.state,
                 geocode_display_name: geocodeResult.success ? geocodeResult.display_name : null,
                 geocode_precision_score: geocodeResult.success ? geocodeResult.precision_score : null,
                 geocode_strategy_used: geocodeResult.success ? `attempt_${geocodeResult.attempt}` : null,
@@ -368,12 +385,13 @@ async function geocodeAndImport() {
                 elevation_fetched_at: elevationFetchedAt
             };
 
-            await updateMeetListingWithGeocode(listing.listing_id, updateData);
+            await update(listing, updateData);
             if (i < listingsNeedingGeocode.length - 1) await sleep(NOMINATIM_DELAY);
         }
         log('✅ Done');
     } catch (err) {
         log(`❌ Error: ${err.message}`);
+        process.exitCode = 1;
     }
 }
 

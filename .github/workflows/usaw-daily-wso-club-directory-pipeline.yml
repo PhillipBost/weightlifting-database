@@ -95,6 +95,7 @@ jobs:
 
       - name: Geocode and import addresses
         env:
+          MEET_GEOGRAPHY_LOOKBACK_DAYS: '7'
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
         run: |

@@ -155,7 +155,8 @@ jobs:
           retention-days: 7
 
   process-meet-locations:
-    if: ${{ !inputs.skip_location_processing }}
+    needs: [daily-meet-scraper, daily-meet-entry-scraper]
+    if: ${{ !cancelled() && !inputs.skip_location_processing }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
 
@@ -177,6 +178,7 @@ jobs:
 
       - name: Process meet locations
         env:
+          MEET_GEOGRAPHY_LOOKBACK_DAYS: '7'
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
         run: |
@@ -203,6 +205,8 @@ jobs:
           retention-days: 7
 
   daily-meet-entry-scraper:
+    needs: daily-meet-scraper
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
 

@@ -222,16 +222,12 @@ async function findExistingLocation(meetId) {
             .eq('iwf_meet_id', meetId.toString())
             .maybeSingle();
 
-        if (error) {
-            console.error(`Error finding location: ${error.message}`);
-            return null;
-        }
+        if (error) throw error;
 
         return data;
 
     } catch (error) {
-        console.error(`Error in findExistingLocation: ${error.message}`);
-        return null;
+        throw new Error('Could not verify existing meet location: ' + error.message);
     }
 }
 
@@ -255,45 +251,49 @@ async function upsertIWFMeetLocation(meetId, locationData = {}, shouldGeocode = 
         throw new Error('Meet ID is required to upsert location');
     }
 
-    // Geocode if we have city/country and coordinates not provided
-    if (shouldGeocode && locationData.city && locationData.country && !locationData.latitude) {
-        const coords = await geocodeLocation(locationData.city, locationData.country);
-        locationData.latitude = coords.latitude;
-        locationData.longitude = coords.longitude;
-    }
+    const { parseEventCity, locationText } = require('./lib/iwf-location');
+    const existing = await findExistingLocation(meetId);
+    const isNew = !existing;
+    const preserved = { db_location_id: existing?.db_location_id, iwf_meet_id: String(meetId), isNew };
+    const incoming = parseEventCity(locationData.city, locationData.country);
+    const differs = (a, b) => a && b && a.trim().toLowerCase() !== b.trim().toLowerCase();
+    if (existing?.manual_override || (existing && locationData.city && !incoming) ||
+        differs(existing?.city, incoming) ||
+        differs(existing?.country, locationData.country)) return preserved;
 
-    // Check if location already exists
-    const existingLocation = await findExistingLocation(meetId);
-    const isNew = !existingLocation;
-
-    const insertData = {
-        iwf_meet_id: meetId.toString(),
-        address: locationData.address || existingLocation?.address || null,
-        location_text: locationData.location_text || existingLocation?.location_text || null,
-        date_range: locationData.date_range || existingLocation?.date_range || null,
-        latitude: locationData.latitude != null ? locationData.latitude : (existingLocation?.latitude || null),
-        longitude: locationData.longitude != null ? locationData.longitude : (existingLocation?.longitude || null),
-        country: locationData.country || existingLocation?.country || null,
-        city: locationData.city || existingLocation?.city || null,
-        venue_name: locationData.venue_name || existingLocation?.venue_name || null,
-        updated_at: new Date().toISOString()
+    const city = existing?.city || incoming;
+    const country = existing?.country || locationData.country;
+    const fields = {
+        city, country, address: locationData.address, venue_name: locationData.venue_name,
+        date_range: locationData.date_range,
+        location_text: locationText(city, country, locationData.location_text || locationData.city)
     };
-
-    // Only set created_at on initial insertion to preserve historical timestamp
-    if (isNew) {
-        insertData.created_at = new Date().toISOString();
+    if (city && country && existing?.latitude == null && existing?.longitude == null) {
+        if (locationData.latitude != null && locationData.longitude != null) {
+            fields.latitude = locationData.latitude;
+            fields.longitude = locationData.longitude;
+        } else if (shouldGeocode && isNew) {
+            Object.assign(fields, await geocodeLocation(city, country));
+        }
     }
-
+    const patch = Object.fromEntries(Object.entries(fields).filter(([key, value]) =>
+        value != null && value !== '' && existing?.[key] == null));
+    if (!Object.keys(patch).length) return preserved;
+    const now = new Date().toISOString();
     try {
-        // Upsert: insert new or update existing based on iwf_meet_id unique constraint
-        const { data: upsertedLocation, error } = await config.supabaseIWF
-            .from('iwf_meet_locations')
-            .upsert(insertData, {
-                onConflict: 'iwf_meet_id',
-                ignoreDuplicates: false
-            })
-            .select('db_location_id, iwf_meet_id, city, country, venue_name')
-            .single();
+        // Never let a failed read or concurrent correction turn into a blind upsert.
+        const table = config.supabaseIWF.from('iwf_meet_locations');
+        let query;
+        if (isNew) {
+            query = table.insert({ ...patch, iwf_meet_id: String(meetId), created_at: now, updated_at: now });
+        } else {
+            query = table.update({ ...patch, updated_at: now }).eq('iwf_meet_id', String(meetId));
+            for (const key of new Set(['city','country','updated_at', ...Object.keys(patch)])) {
+                query = existing[key] == null ? query.is(key, null) : query.eq(key, existing[key]);
+            }
+        }
+        const { data: upsertedLocation, error } = await query
+            .select('db_location_id, iwf_meet_id, city, country, venue_name').single();
 
         if (error) {
             throw new Error(`Error upserting location: ${error.message}`);
@@ -367,7 +367,9 @@ function extractMeetMetadata(eventId, year) {
             Date: event.date,
             URL: event.url,
             endpoint: event.endpoint || null,
-            location_city: event.location_city || null,
+            location_city: require('./lib/iwf-location').parseEventCity(
+                event.location, event.location_country, event.location_city),
+            location_text: event.location || null,
             location_country: event.location_country || null,
             batch_id: `event_discovery_${year}`,
             scraped_date: new Date().toISOString()
@@ -399,12 +401,12 @@ function parseLocationData(meetData) {
         ? mapCountryCodeToName(meetData.location_country) || meetData.location_country
         : null;
 
+    const { parseEventCity, locationText } = require('./lib/iwf-location');
+    const city = parseEventCity(meetData.location_text, meetData.location_country, meetData.location_city);
     return {
-        city: meetData.location_city || null,
+        city,
         country: countryName,
-        location_text: meetData.location_city && countryName
-            ? `${meetData.location_city}, ${countryName}`
-            : null,
+        location_text: locationText(city, countryName, meetData.location_text || meetData.location_city),
         date_range: meetData.Date || null,
         latitude: null,
         longitude: null,
@@ -430,7 +432,7 @@ async function geocodeLocation(city, country) {
     }
 
     const query = `${city}, ${country}`;
-    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=json&limit=1`;
+    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=json&addressdetails=1&limit=5`;
 
     try {
         // Rate limiting: 1 request per second per Nominatim usage policy
@@ -449,9 +451,18 @@ async function geocodeLocation(city, country) {
 
         const results = await response.json();
 
-        if (results && results.length > 0) {
-            const lat = parseFloat(results[0].lat);
-            const lon = parseFloat(results[0].lon);
+        const { normalizeToIocCountryCode } = require('./owlcms-geocoder');
+        const host = normalizeToIocCountryCode(country);
+        const matches = results.filter(r => {
+            const addr = r.address || {};
+            const locality = addr.city || addr.town || addr.village || addr.municipality;
+            return host && host === normalizeToIocCountryCode(addr.country_code) &&
+                locality?.localeCompare(city, 'en', { sensitivity: 'base' }) === 0 &&
+                Math.abs(parseFloat(r.lat)) <= 90 && Math.abs(parseFloat(r.lon)) <= 180;
+        });
+        if (matches.length === 1) {
+            const lat = parseFloat(matches[0].lat);
+            const lon = parseFloat(matches[0].lon);
             console.log(`  ✓ Geocoded "${query}": ${lat.toFixed(4)}, ${lon.toFixed(4)}`);
             return { latitude: lat, longitude: lon };
         } else {

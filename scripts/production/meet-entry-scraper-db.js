@@ -3,7 +3,7 @@
  * 
  * Scrapes meet entries from Sport80 and saves them to Supabase `usaw_meet_entries`.
  * Handles:
- *  - Finding Meets in `usaw_meets` (Read-only for meets)
+ *  - Matching completed meets and filling missing verified geography
  *  - Finding or Creating Lifters in `usaw_lifters`
  *  - Upserting Entries (deduplicated by meet_id/meet_name + member_id)
  * 
@@ -15,6 +15,10 @@
 require('dotenv').config();
 const puppeteer = require('puppeteer');
 const { createClient } = require('@supabase/supabase-js');
+const { createMeetIngestion, guardValues, protectedMeet, postalConflict, listingGeography } =
+    require('../geographic/meet-geography-reconciler');
+const { fold, calendarRange } = require('../geographic/lib/meet-geography-normalizer');
+const { evidenceIssue, pointIssue } = require('../geographic/lib/meet-geography-validation');
 const { findOrCreateLifterEnhanced } = require('./findOrCreateLifter-enhanced');
 const minimist = require('minimist');
 const fs = require('fs');
@@ -782,57 +786,8 @@ async function scrapeEntriesFromPage(targetPage) {
 
 // ------------- DATABASE LOGIC -------------
 
-// Helper only for Date object creation if needed, no longer modifying meets table
-function parseDateString(dateStr) {
-    if (!dateStr) return null;
-    const cleanStr = dateStr.replace(/(\d+)(st|nd|rd|th)/g, '$1');
-    const date = new Date(cleanStr);
-    if (isNaN(date.getTime())) return null;
-    return date.toISOString().split('T')[0];
-}
-
-// Helper to separate date from time/timezone junk
-function cleanDatePart(str) {
-    if (!str) return '';
-    return str
-        .replace(/\d{1,2}:\d{2}\s+(AM|PM)/gi, '') // Remove time
-        .replace(/\([A-Z]+\)/g, '')               // Remove timezone
-        .trim();
-}
-
-// Robust date parser (handles ranges, ordinals, etc.)
 function parseDatesFromEventDate(eventDate) {
-    if (!eventDate) return { start: null, end: null };
-
-    const parts = eventDate.split(' - ');
-
-    if (parts.length === 2) {
-        // Range: "Start - End"
-        const startRaw = cleanDatePart(parts[0]);
-        const endRaw = cleanDatePart(parts[1]);
-
-        const start = parseDateString(startRaw);
-        const end = parseDateString(endRaw);
-
-        return { start, end };
-    }
-
-    if (parts.length === 1) {
-        // Single date
-        const raw = cleanDatePart(parts[0]);
-        const date = parseDateString(raw);
-        if (date) {
-            return { start: date, end: date }; // Single day event has same start/end
-        }
-    }
-
-    return { start: null, end: null };
-}
-
-// COMPATIBILITY WRAPPER for existing findMeet usage
-function parseStartDateFromRange(dateRange) {
-    const { start } = parseDatesFromEventDate(dateRange);
-    return start;
+    return calendarRange(eventDate) || { start: null, end: null };
 }
 
 async function findMeet(meetData) {
@@ -849,15 +804,16 @@ async function findMeet(meetData) {
     }
 
     // Try match on name AND date falling between start and end date
-    let { data } = await supabase
+    const { data, error } = await supabase
         .from('usaw_meets')
         .select('meet_id, Meet, Date')
         .eq('Meet', meet_name)
         .gte('Date', startDate)
         .lte('Date', endDate)
-        .limit(1);
+        .limit(2);
 
-    if (data && data.length > 0) {
+    if (error) throw new Error(error.message);
+    if (data && data.length === 1) {
         return data[0];
     }
 
@@ -869,9 +825,8 @@ async function findMeet(meetData) {
 // This captures Sport80 announcements, whether matched to usaw_meets or not
 async function upsertMeetListing(meetData, meetDetails, matchedMeetId = null) {
     const { meet_name, date_range } = meetData;
-    // const eventDate = parseStartDateFromRange(date_range);  // No longer needed - using date_range directly
 
-    if (!date_range) {
+    if (!calendarRange(date_range)) {
         log(`  ⚠️ Cannot create listing without valid event_date for "${meet_name}"`);
         return null;
     }
@@ -880,10 +835,6 @@ async function upsertMeetListing(meetData, meetDetails, matchedMeetId = null) {
     // Parse start and end dates for sorting
     const { start, end } = parseDatesFromEventDate(date_range);
 
-    // Parse granular address fields
-    const { parseAddressIntelligently } = require('../geographic/fix-address-parsing');
-    const parsedAddr = parseAddressIntelligently(meetDetails.address || meetData.location || '');
-
     const listingData = {
         meet_name,
         event_date: date_range,
@@ -891,11 +842,6 @@ async function upsertMeetListing(meetData, meetDetails, matchedMeetId = null) {
         end_date: end,
         meet_type: meetDetails.meetType || null,
         address: meetDetails.address || null,
-        street_address: parsedAddr.street_address || null,
-        city: parsedAddr.city || null,
-        state: parsedAddr.state || null,
-        zip_code: parsedAddr.zip_code || null,
-        country: parsedAddr.country || 'United States',
         meet_description: meetDetails.description || null,
         latitude: meetDetails.latitude || null,
         longitude: meetDetails.longitude || null,
@@ -912,20 +858,50 @@ async function upsertMeetListing(meetData, meetDetails, matchedMeetId = null) {
     };
 
     // Check for existing record to provide clear logging
-    const { data: existing } = await supabase
+    const { data: existing, error: lookupError } = await supabase
         .from('usaw_meet_listings')
-        .select('listing_id')
+        .select('*')
         .eq('meet_name', meet_name)
         .eq('event_date', date_range)
         .maybeSingle();
 
+    if (lookupError) throw new Error(lookupError.message);
+    const locationKeys = ['address', 'location_text', 'street_address', 'city', 'state', 'zip_code',
+        'country', 'latitude', 'longitude', 'manual_correction', 'geocode_strategy_used', 'elevation_source'];
     if (existing) {
+        const addressChanged = existing.address && listingData.address &&
+            fold(existing.address) !== fold(listingData.address);
+        for (const key of locationKeys) {
+            if (addressChanged || protectedMeet(existing) || String(existing[key] ?? '').trim()) delete listingData[key];
+        }
+        if (addressChanged) {
+            log('Changed listing address held for review: ' + existing.listing_id);
+            return { listing_id: existing.listing_id, meet_id: null };
+        }
+        if (existing.meet_id != null && existing.meet_id !== matchedMeetId) {
+            delete listingData.meet_id;
+            delete listingData.meet_match_status;
+        }
         log(`  ✅ Match found in usaw_meet_listings (Scraper): ID ${existing.listing_id}`);
     } else {
         log(`  ➕ No existing listing found for "${meet_name}". Prepared to insert new record.`);
     }
 
-    // Upsert: insert if new, update last_seen_at if exists
+    // Never combine a partial stored point with one coordinate from a later scrape.
+    const candidate = { ...existing, ...listingData };
+    const issue = evidenceIssue(candidate) || (await postalConflict(supabase, candidate) && 'verified_postal_conflict');
+    if (issue || (existing && evidenceIssue(existing))) {
+        log('Listing geography held for review: ' + meet_name + ' ' + (issue || evidenceIssue(existing)));
+        for (const key of locationKeys) delete listingData[key];
+    } else {
+        if (existing?.latitude != null || existing?.longitude != null || existing?.elevation_meters != null ||
+            pointIssue(candidate)) {
+            delete listingData.latitude;
+            delete listingData.longitude;
+        }
+        Object.assign(listingData, listingGeography(candidate));
+    }
+    // Insert new listings or conditionally refresh the row we inspected.
     let data = { listing_id: 'DRY-RUN-LISTING', meet_id: matchedMeetId };
     let error = null;
 
@@ -944,12 +920,12 @@ async function upsertMeetListing(meetData, meetDetails, matchedMeetId = null) {
             .join('\n');
         log(`    [DRY RUN] Listing data preview:\n${preview}`);
     } else {
-        const { data: upsertData, error: upsertError } = await supabase
-            .from('usaw_meet_listings')
-            .upsert(listingData, {
-                onConflict: 'meet_name,event_date',
-                ignoreDuplicates: false
-            })
+        const table = supabase.from('usaw_meet_listings');
+        const write = existing
+            ? guardValues(table.update(listingData).eq('listing_id', existing.listing_id),
+                existing, [...locationKeys, 'elevation_meters', 'meet_name', 'event_date', 'start_date', 'end_date', 'meet_id', 'meet_match_status'])
+            : table.insert(listingData);
+        const { data: upsertData, error: upsertError } = await write
             .select('listing_id, meet_id')
             .single();
         data = upsertData;
@@ -1224,6 +1200,7 @@ ENVIRONMENT VARIABLES:
 }
 
 async function run() {
+    const ingest = createMeetIngestion(supabase, log);
     const argv = minimist(process.argv.slice(2), {
         string: ['from', 'to', 'year', 'days'],
         boolean: ['headless', 'dry-run', 'meta-only', 'help'],
@@ -1377,9 +1354,12 @@ async function run() {
                 if (m.eid) {
                     const locDetails = await scrapeLocatorDetails(m.eid);
                     if (locDetails.description) meetDetails.description = locDetails.description;
-                    // Override GPS with locator view data if missing from search results
-                    if (!meetDetails.latitude && locDetails.latitude) meetDetails.latitude = locDetails.latitude;
-                    if (!meetDetails.longitude && locDetails.longitude) meetDetails.longitude = locDetails.longitude;
+                    // Both coordinates must come from the same observation.
+                    if ((!meetDetails.latitude || !meetDetails.longitude) &&
+                        locDetails.latitude && locDetails.longitude) {
+                        meetDetails.latitude = locDetails.latitude;
+                        meetDetails.longitude = locDetails.longitude;
+                    }
                     if (!meetDetails.address && locDetails.address) meetDetails.address = locDetails.address;
                 }
 
@@ -1393,6 +1373,7 @@ async function run() {
                 }
 
                 const listingId = listing.listing_id;
+                if (!isDryRun && listing.meet_id != null) await ingest(listing.meet_id);
 
                 // Navigate to entry list — use entry_list_url from locator JSON if available
                 const entryPage = m.eid ? await navigateToLocatorForEntries(m.eid, m.entry_list_url) : null;
@@ -1560,6 +1541,7 @@ async function run() {
 
     } catch (e) {
         log(`Fatal error: ${e.message}`);
+        process.exitCode = 1;
         console.error(e);
     } finally {
         await browser.close();

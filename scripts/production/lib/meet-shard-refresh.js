@@ -9,64 +9,109 @@
 
 const { generateMeet } = require('../assembler');
 
-/**
- * Drain public.meet_shard_queue atomically.
- * Tolerates missing table (42P01) if migration has not been applied yet.
- */
-async function drainMeetShardQueue(pool, logPrefix = '[MEET-SHARD]') {
-    if (!pool) return { drained: 0 };
+const retrySeconds = [60, 300, 900, 3600, 21600];
+const due = 'failed_at IS NULL AND next_attempt_at <= statement_timestamp()';
+const versionMatch = 'federation = $1 AND meet_id = $2 AND xmin::text = $3 AND ctid::text = $4';
 
-    let totalDrained = 0;
+function startMeetShardRetryPoll(runDrain) {
+    // Use the same per-process guard as startup and notification drains.
+    const timer = setInterval(runDrain, 30000);
+    timer.unref();
+    return timer;
+}
+
+async function processMeet(client, row, build) {
+    const { federation, meet_id } = row;
+    const key = [federation, meet_id];
+    // Serialize queue workers without holding a queue row lock over file I/O.
+    // Read the current tuple only after taking the transaction-scoped lock.
+    const lock = await client.query(
+        `SELECT pg_try_advisory_xact_lock(hashtext('meet_shard_queue'),
+                 hashtext($1::text || ':' || $2::text)) AS acquired`, key);
+    if (!lock.rows[0].acquired) return { status: 'busy' };
+    const current = await client.query(
+        `SELECT attempt_count, xmin::text AS revision, ctid::text AS tuple
+         FROM public.meet_shard_queue
+         WHERE federation = $1 AND meet_id = $2 AND ${due}`, key);
+    if (!current.rows.length) return { status: 'skipped' };
+    const { attempt_count, revision, tuple } = current.rows[0];
+    const version = [...key, revision, tuple];
+
+    // The assembler can catch a database error and return success:false while
+    // PostgreSQL still requires a rollback before we can record the failure.
+    await client.query('SAVEPOINT meet_build');
+    let result;
+    try {
+        result = await build({ federation, meet_id }, client);
+    } catch (err) {
+        result = { success: false, error: err?.message || String(err) };
+    }
+    if (result?.success === true) {
+        const deleted = await client.query(
+            `DELETE FROM public.meet_shard_queue WHERE ${versionMatch}`, version);
+        return deleted.rowCount === 1 ? { status: 'drained', result } : { status: 'superseded' };
+    }
+
+    await client.query('ROLLBACK TO SAVEPOINT meet_build');
+    const delay = retrySeconds[attempt_count] ?? null;
+    const error = String(result?.error || 'Unknown build failure').replace(/\x00/g, '').slice(0, 2000);
+    const saved = await client.query(
+        `UPDATE public.meet_shard_queue
+         SET attempt_count = attempt_count + 1, last_error = $5,
+             last_attempt_at = statement_timestamp(),
+             next_attempt_at = statement_timestamp() + $6::integer * interval '1 second',
+             failed_at = CASE WHEN $6::integer IS NULL THEN statement_timestamp() ELSE NULL END
+         WHERE ${versionMatch}`, [...version, error, delay]);
+    if (saved.rowCount !== 1) return { status: 'superseded' };
+    return { status: delay === null ? 'exhausted' : 'scheduled', delay, error };
+}
+
+async function drainMeetShardQueue(pool, logPrefix = '[MEET-SHARD]', build = generateMeet) {
+    const counts = { drained: 0, scheduled: 0, exhausted: 0, superseded: 0, busy: 0, skipped: 0 };
+    if (!pool) return counts;
     while (true) {
         let rows;
         try {
-            const res = await pool.query(
-                `SELECT federation, meet_id, enqueued_at
-                 FROM public.meet_shard_queue
-                 ORDER BY enqueued_at ASC
-                 LIMIT 100`
-            );
-            rows = res.rows;
+            ({ rows } = await pool.query(
+                `SELECT federation, meet_id FROM public.meet_shard_queue
+                 WHERE ${due}
+                 ORDER BY next_attempt_at, enqueued_at, federation, meet_id LIMIT 100`));
         } catch (err) {
-            if (err.code === '42P01') {
-                // Table does not exist yet
-                return { drained: totalDrained, missingTable: true };
-            }
+            if (err.code === '42P01') return { ...counts, missingTable: true };
             throw err;
         }
-
-        if (!rows || rows.length === 0) break;
-
-        console.log(`\n⚡ ${logPrefix} Draining batch of ${rows.length} meet shard update(s)...`);
-
+        if (!rows.length) return counts;
         const client = await pool.connect();
+        let discard = false;
+        let progressed = false;
         try {
             for (const row of rows) {
-                const { federation, meet_id } = row;
+                let outcome;
                 try {
-                    const result = await generateMeet({ federation, meet_id }, client);
-                    if (result && result.success) {
-                        console.log(`${logPrefix} ✅ Compiled meet shard for ${federation.toUpperCase()} Meet ${meet_id} (${result.result_count} results)`);
-                        totalDrained++;
-                    } else {
-                        console.warn(`${logPrefix} ⚠️ Meet shard build failed for ${federation.toUpperCase()} Meet ${meet_id}: ${result?.error || 'Unknown error'}`);
-                    }
-                } catch (compileErr) {
-                    console.error(`${logPrefix} ❌ Exception compiling meet shard for ${federation.toUpperCase()} Meet ${meet_id}:`, compileErr.message);
+                    await client.query('BEGIN');
+                    outcome = await processMeet(client, row, build);
+                    const committed = await client.query('COMMIT');
+                    if (committed.command !== 'COMMIT') throw new Error('Queue transaction did not commit');
+                } catch (err) {
+                    try { await client.query('ROLLBACK'); } catch { discard = true; }
+                    throw err;
                 }
-
-                await client.query(
-                    `DELETE FROM public.meet_shard_queue
-                     WHERE federation = $1 AND meet_id = $2`,
-                    [federation, meet_id]
-                );
+                counts[outcome.status]++;
+                if (['busy', 'skipped', 'superseded'].includes(outcome.status)) continue;
+                progressed = true;
+                const label = row.federation.toUpperCase() + ' Meet ' + row.meet_id;
+                if (outcome.status === 'drained') {
+                    console.log(`${logPrefix} Compiled meet shard for ${label} (${outcome.result.result_count} results)`);
+                } else {
+                    const action = outcome.delay === null ? 'manual review required' : 'retry in ' + outcome.delay + ' seconds';
+                    console.warn(`${logPrefix} Build failed for ${label}, ${action}: ${outcome.error}`);
+                }
             }
         } finally {
-            client.release();
+            client.release(discard);
         }
+        if (rows.length < 100 || !progressed) return counts;
     }
-
-    return { drained: totalDrained };
 }
 
 /**
@@ -185,6 +230,7 @@ async function enqueueMeetShards(supabase, federation, meetIds) {
 }
 
 module.exports = {
+    startMeetShardRetryPoll,
     drainMeetShardQueue,
     triggerMeetShardRefresh,
     enqueueMeetShards,

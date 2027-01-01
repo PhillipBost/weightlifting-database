@@ -51,30 +51,51 @@ function parseArgs() {
 async function sweep(options = {}) {
     const meetId = options.meetId || parseArgs().targetMeetId;
 
-    const { publishedMeets, coordinates, resolveSubdivision, saveIfUnchanged } = require('./lib/owlcms-host-subdivision');
+    const { publishedMeets, coordinates, resolveSubdivision, saveIfUnchanged,
+        protectedHost, hostMunicipality } = require('./lib/owlcms-host-subdivision');
     for await (const meet of publishedMeets(supabase, meetId, true)) {
         const patch = {};
         try {
-            if (!coordinates(meet)) {
-                const rawComp = { competitionCity: meet.rawCity, competitionSite: meet.rawVenue };
+            if (protectedHost(meet)) continue;
+            // A retry must use the same postal and street evidence as the first
+            // attempt. Discard the saved evidence if the reviewed city changed.
+            const prior = meet.geography_inference;
+            const source = prior?.competition_city_raw && prior.municipality?.city === meet.city
+                ? { ...meet, city: prior.competition_city_raw } : meet;
+            const parsed = hostMunicipality(source);
+            if (['region_conflict','country_conflict'].includes(parsed.reason)) continue;
+            // Only normalize a copy of the submitted value. A different live
+            // city can be a reviewed correction, even without a manual flag.
+            const original = meet.rawCity || meet.rootCity;
+            // The publication hook targets one meet. During a catch-up sweep
+            // only extract embedded addresses, leaving historical labels alone.
+            const normalizeCity = meetId != null || parsed.street || parsed.postalCode;
+            if (normalizeCity && source === meet && original && original === meet.city &&
+                parsed.city && parsed.city !== meet.city) {
+                patch.city = parsed.city;
+                patch.geography_inference = { ...meet.geography_inference,
+                    competition_city_raw: original, municipality: parsed };
+            }
+            if (parsed.city && !coordinates(meet)) {
                 const geo = await geocodeOwlcmsMeet({
-                    venue: meet.venue || rawComp.competitionSite,
-                    city: meet.city || rawComp.competitionCity,
-                    country: meet.host_country_code || meet.country,
-                    rawComp
+                    venue: parsed.street || meet.venue || meet.rawVenue,
+                    city: parsed.city,
+                    country: meet.host_country_code || meet.selectedCountry || meet.country,
+                    subdivision: meet.host_subdivision_name || parsed.regionName,
+                    postalCode: parsed.postalCode
                 });
                 if (geo && coordinates(geo) &&
                     (meet.latitude == null || Number(meet.latitude) === Number(geo.latitude)) &&
                     (meet.longitude == null || Number(meet.longitude) === Number(geo.longitude))) {
                     if (meet.latitude == null) patch.latitude = geo.latitude;
                     if (meet.longitude == null) patch.longitude = geo.longitude;
-                    if (!meet.country && geo.country_name) patch.country = geo.country_name;
-                    if (!meet.host_country_code && geo.ioc_country_code) patch.host_country_code = geo.ioc_country_code;
+                    patch.geography_inference = { ...(patch.geography_inference || meet.geography_inference),
+                        geocoding: geo };
                 }
             }
             // Country inferred by this search is not independent host evidence.
             const outcome = await resolveSubdivision({
-                ...meet, latitude: patch.latitude ?? meet.latitude, longitude: patch.longitude ?? meet.longitude
+                ...meet, ...patch, city: parsed.regionCode ? source.city : parsed.city
             });
             Object.assign(patch, outcome.patch);
             if (Object.keys(patch).length && !await saveIfUnchanged(supabase, meet, patch)) {

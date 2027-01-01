@@ -256,7 +256,6 @@ async function extractEventData(cardHandle, endpointInfo) {
 
             // Second normal__text contains location
             let location = null;
-            let city = null;
             let country = null;
 
             if (normalTexts[1]) {
@@ -265,10 +264,6 @@ async function extractEventData(cardHandle, endpointInfo) {
 
                 if (strongElem) {
                     country = strongElem.textContent.trim();
-
-                    // Extract city (everything before the strong tag)
-                    const fullText = normalTexts[1].textContent.trim();
-                    city = fullText.replace(country, '').replace(',', '').trim();
                 }
 
                 location = locationText;
@@ -278,13 +273,14 @@ async function extractEventData(cardHandle, endpointInfo) {
                 event_name: eventName,
                 date: date,
                 location: location,
-                location_city: city,
                 location_country: country,
                 url: href,
                 endpoint: endpoint.endpoint,
                 year: endpoint.year
             };
         }, endpointInfo);
+        eventData.location_city = require('./lib/iwf-location').parseEventCity(
+            eventData.location, eventData.location_country);
 
         // Extract event_id from URL
         if (eventData.url) {

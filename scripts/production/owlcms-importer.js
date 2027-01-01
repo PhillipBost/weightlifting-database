@@ -31,7 +31,7 @@ const { promisify } = require('util');
 const gzipAsync = promisify(zlib.gzip);
 const { resolveOrDiscoverFederation, searchFederations } = require('./federation-resolver.js');
 const { geocodeOwlcmsMeet, normalizeToIocCountryCode } = require('./owlcms-geocoder.js');
-const { resolveSubdivision } = require('./lib/owlcms-host-subdivision');
+const { resolveSubdivision, hostMunicipality, protectedHost } = require('./lib/owlcms-host-subdivision');
 const { enqueueAthleteEvaluations, CORE_FEDERATION_UUIDS } = require('./lib/athlete-evaluator-engine.js');
 
 /**
@@ -591,14 +591,14 @@ async function importOwlcmsJson(data, options = {}) {
     const meetName = (comp.competitionName || comp.name || data.competitionName || 'OWLCMS Competition').trim();
     const startDate = normalizeDate(comp.competitionDate || comp.localizedCompetitionDate || data.startDate);
     const endDate = normalizeDate(comp.competitionEndDate || comp.competitionDate || data.endDate);
-    const city = comp.competitionCity || data.city || null;
+    const rawCity = comp.competitionCity || data.city || null;
 
     // competitionSite is the venue free-text (verified across all available
     // exports: school names, street addresses, or a city name). It must NEVER
     // be treated as a country. The owlcms format has no host-country field;
     // comp.country / data.country are the only legitimate sources and are
     // absent in every observed export.
-    const venue = comp.competitionSite || null;
+    const venue = comp.competitionSite || data.venue || null;
     const hostCountryRaw = comp.country || data.country || null;
     const country = hostCountryRaw;
     // Preserve organizer and federation independently; never cross-populate via fallback.
@@ -684,17 +684,27 @@ async function importOwlcmsJson(data, options = {}) {
     // Conservative competition-scope suggestion + full evidence
     const scopeEvidence = inferCompetitionScope(federationMeta, recordEvidence, meetTeams);
     
-    // Geocode meet host location via OpenStreetMap (OSM) Nominatim
+    const cleared = new Set(Array.isArray(uploaderSelections?.cleared) ? uploaderSelections.cleared : []);
+    const hostCode = cleared.has('host_country_code') ? null :
+        normalizeToIocCountryCode(uploaderSelections?.host_country_code) ||
+        normalizeToIocCountryCode(country) || hostCountry.adopted_code;
+    const evidence = { city: rawCity, venue, country, host_country_code: hostCode,
+        uploader_selections: uploaderSelections };
+    // A cleared subdivision must not erase an independently supplied city.
+    const parsed = hostMunicipality({ ...evidence, uploader_selections: null });
+    const city = cleared.has('city') ? null : parsed.city;
+    // Geocode only the validated host, retaining the original source for audit.
     let latitude = null;
     let longitude = null;
     let geocodeInfo = null;
-    if (!dryRun) {
+    if (!dryRun && city && !protectedHost(evidence)) {
         try {
             geocodeInfo = await geocodeOwlcmsMeet({
-                venue,
+                venue: parsed.street || venue,
                 city,
-                country: hostCountry.adopted_code || country,
-                rawComp: comp
+                country: hostCode || country,
+                subdivision: parsed.regionName,
+                postalCode: parsed.postalCode
             });
             if (geocodeInfo && geocodeInfo.latitude != null && geocodeInfo.longitude != null) {
                 latitude = geocodeInfo.latitude;
@@ -715,7 +725,7 @@ async function importOwlcmsJson(data, options = {}) {
         venue: venue,
         latitude: latitude,
         longitude: longitude,
-        host_country_code: hostCountry.adopted_code,
+        host_country_code: hostCode,
         host_subdivision_code: null,
         host_subdivision_name: null,
         organizer: organizer,
@@ -726,7 +736,8 @@ async function importOwlcmsJson(data, options = {}) {
         geography_inference: {
             as_of_date: startDate,
             venue_raw: venue,
-            competition_city_raw: city,
+            competition_city_raw: rawCity,
+            municipality: parsed,
             host_country: hostCountry,
             sanction_federation: {
                 raw: rawFed,
@@ -759,7 +770,7 @@ async function importOwlcmsJson(data, options = {}) {
                 venue,
                 latitude,
                 longitude,
-                host_country_code: hostCountry.adopted_code,
+                host_country_code: hostCode,
                 organizer,
                 organizer_federation_id: organizerCandidate.adopted_id,
                 federation_id: federationId,
@@ -779,7 +790,9 @@ async function importOwlcmsJson(data, options = {}) {
         };
     }
     
-    const subdivision = await resolveSubdivision(meetRow);
+    const subdivision = protectedHost(meetRow) || ['region_conflict','country_conflict'].includes(parsed.reason)
+        ? { reason: parsed.reason || 'manual', patch: {}, duration_ms: 0 }
+        : await resolveSubdivision({ ...meetRow, city: parsed.regionCode ? rawCity : city });
     Object.assign(meetRow, subdivision.patch);
     console.log('[OWLCMS_IMPORTER] Subdivision', subdivision.reason, subdivision.duration_ms, 'ms');
 
@@ -1161,7 +1174,7 @@ async function importOwlcmsJson(data, options = {}) {
         city: city,
         country: country,
         venue: venue,
-        host_country_code: hostCountry.adopted_code,
+        host_country_code: hostCode,
         organizer: organizer,
         organizer_federation_id: organizerCandidate.adopted_id,
         federation_id: federationId,

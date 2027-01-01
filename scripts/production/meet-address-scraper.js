@@ -14,6 +14,8 @@ const fs = require('fs');
 const path = require('path');
 const puppeteer = require('puppeteer');
 const { createClient } = require('@supabase/supabase-js');
+const { createMeetIngestion, readPages } = require('../geographic/meet-geography-reconciler');
+const { matchEvent } = require('../geographic/lib/meet-geography-normalizer');
 
 // Initialize Supabase client
 const supabase = createClient(
@@ -176,10 +178,9 @@ async function scrapeMeetAddressesFromPage() {
                     if (meetInfo.date_location) {
                         // Try to extract location (usually after the last dash)
                         const parts = meetInfo.date_location.split(' - ');
-                        if (parts.length >= 2) {
-                            meetInfo.location = parts[parts.length - 1].trim();
-                            meetInfo.date_range = parts.slice(0, -1).join(' - ').trim();
-                        }
+                        const dates = parts.length > 1 && /\b(?:19|20)\d{2}\b/.test(parts[1]) ? 2 : 1;
+                        meetInfo.date_range = parts.slice(0, dates).join(' - ').trim();
+                        meetInfo.location = parts.slice(dates).join(' - ').trim() || null;
                     }
 
                     results.push(meetInfo);
@@ -197,7 +198,7 @@ async function scrapeMeetAddressesFromPage() {
 }
 
 // Click on meets to expand and get address details
-async function expandMeetAndGetAddress(meetIndex) {
+async function expandMeetAndGetAddress(meetIndex, event) {
     try {
         log(`Expanding meet ${meetIndex + 1} to get address...`);
 
@@ -210,6 +211,11 @@ async function expandMeetAndGetAddress(meetIndex) {
         }
 
         const targetHeader = expansionHeaders[meetIndex];
+        const belongsToEvent = await targetHeader.evaluate((header, expected) =>
+            header.querySelector('strong')?.textContent?.trim() === expected.meet_name &&
+            header.querySelector('span.d-block.mt-2.grey--text')?.textContent?.trim() === expected.date_location,
+        event);
+        if (!belongsToEvent) return null;
 
         // First, close any previously opened panels by checking if they're active
         const activePanels = await page.$$('.v-expansion-panel--active');
@@ -230,9 +236,8 @@ async function expandMeetAndGetAddress(meetIndex) {
         await new Promise(resolve => setTimeout(resolve, 2000));
 
         // Extract address from the currently active expanded panel only
-        const addressInfo = await page.evaluate(() => {
-            // Look for the currently active expansion panel
-            const activePanel = document.querySelector('.v-expansion-panel--active');
+        const addressInfo = await targetHeader.evaluate(header => {
+            const activePanel = header.closest('.v-expansion-panel--active');
             if (!activePanel) {
                 return null;
             }
@@ -260,7 +265,7 @@ async function expandMeetAndGetAddress(meetIndex) {
             log(`   Address: ${addressInfo.substring(0, 100)}...`);
         }
 
-        return addressInfo;
+        return addressInfo ? { addressInfo, targetHeader } : null;
 
     } catch (error) {
         log(`Error expanding meet ${meetIndex + 1}: ${error.message}`);
@@ -269,20 +274,20 @@ async function expandMeetAndGetAddress(meetIndex) {
 }
 
 // Extract GPS coordinates from Google Maps iframe
-async function extractGoogleMapsCoordinates(page) {
+async function extractGoogleMapsCoordinates(page, targetHeader) {
     try {
         log('🗺️ Attempting to extract Google Maps coordinates...');
 
         // Wait for iframe to load within the active panel (20s timeout with polling)
         const iframeLoaded = await page.waitForFunction(
-            () => {
-                const activePanel = document.querySelector('.v-expansion-panel--active');
+            header => {
+                const activePanel = header.closest('.v-expansion-panel--active');
                 if (!activePanel) return false;
 
                 const iframe = activePanel.querySelector('iframe[src*="google.com/maps"]');
                 return iframe !== null;
             },
-            { timeout: 20000, polling: 1000 }
+            { timeout: 20000, polling: 1000 }, targetHeader
         ).catch(() => false);
 
         if (!iframeLoaded) {
@@ -291,8 +296,8 @@ async function extractGoogleMapsCoordinates(page) {
         }
 
         // Get the iframe's src URL from the ACTIVE PANEL (prevents coordinate leakage!)
-        const iframeSrc = await page.evaluate(() => {
-            const activePanel = document.querySelector('.v-expansion-panel--active');
+        const iframeSrc = await targetHeader.evaluate(header => {
+            const activePanel = header.closest('.v-expansion-panel--active');
             if (!activePanel) return null;
             const iframe = activePanel.querySelector('iframe[src*="google.com/maps"]');
             return iframe ? iframe.src : null;
@@ -304,14 +309,13 @@ async function extractGoogleMapsCoordinates(page) {
         }
 
         // Strategy 1: Try to extract from the iframe src directly (most reliable if present)
-        log(`   🔍 Checking iframe src for coordinates: ${iframeSrc.substring(0, 100)}...`);
+        log('Checking active map for coordinates');
         const srcCoordinates = parseCoordinatesFromUrl(iframeSrc);
         if (srcCoordinates) {
             log(`   📍 Extracted from iframe src: ${srcCoordinates.latitude}, ${srcCoordinates.longitude}`);
             return {
                 latitude: srcCoordinates.latitude,
                 longitude: srcCoordinates.longitude,
-                source_url: iframeSrc,
                 strategy: 'sport80_google_maps_iframe_src'
             };
         }
@@ -371,7 +375,6 @@ async function extractGoogleMapsCoordinates(page) {
                     return {
                         latitude: coordinates.latitude,
                         longitude: coordinates.longitude,
-                        source_url: mapsUrl,
                         strategy: 'sport80_google_maps_link'
                     };
                 }
@@ -524,100 +527,7 @@ async function goToNextPage() {
     }
 }
 
-// Get meets from database that need addresses or coordinate updates
-async function getMeetsNeedingAddresses() {
-    try {
-        log('📊 Querying database for meets needing updates...');
 
-        let allMeets = [];
-        let page = 0;
-        const pageSize = 1000;
-        let hasMore = true;
-
-        while (hasMore) {
-            const { data, error } = await supabase
-                .from('usaw_meets')
-                .select('meet_id, Meet, "Date", address, geocode_precision_score')
-                .or('address.is.null,geocode_precision_score.is.null,geocode_precision_score.lte.5')
-                .range(page * pageSize, (page + 1) * pageSize - 1);
-
-            if (error) {
-                throw new Error(`Failed to fetch meets: ${error.message}`);
-            }
-
-            if (data && data.length > 0) {
-                allMeets = allMeets.concat(data);
-                hasMore = data.length === pageSize;
-                page++;
-                log(`📄 Fetched page ${page}, total so far: ${allMeets.length}`);
-            } else {
-                hasMore = false;
-            }
-        }
-
-        // Show breakdown of what needs updating
-        const needsAddress = allMeets.filter(m => !m.address).length;
-        const needsCoordinates = allMeets.filter(m => m.address && (!m.geocode_precision_score || m.geocode_precision_score <= 5)).length;
-
-        log(`📋 Found ${allMeets.length} meets needing updates:`);
-        log(`   - ${needsAddress} need addresses`);
-        log(`   - ${needsCoordinates} need coordinate improvements`);
-
-        return allMeets;
-
-    } catch (error) {
-        log(`❌ Database query failed: ${error.message}`);
-        throw error;
-    }
-}
-
-// Update meet with address data and optional coordinate data
-async function updateMeetAddress(meetId, meetName, addressData, coordinateData = null) {
-    try {
-        const updateData = {
-            address: addressData.address,
-            location_text: addressData.location,
-            date_range: addressData.date_range
-        };
-
-        // Add coordinate data if provided
-        if (coordinateData) {
-            updateData.latitude = coordinateData.latitude;
-            updateData.longitude = coordinateData.longitude;
-            updateData.geocode_precision_score = 6;
-            updateData.geocode_strategy_used = coordinateData.strategy;
-            updateData.geocode_display_name = `Direct coordinates from Sport80: ${coordinateData.source_url}`;
-            updateData.geocode_success = true;
-        } else {
-            // If we are updating the address text but don't have new coordinates,
-            // we MUST reset the geocoding status so the geocoder knows to re-process this meet.
-            // (Previously, if we improved the address but the score was low, the geocoder might ignore it 
-            // or the loop logic would get stuck).
-            updateData.geocode_precision_score = null;
-            updateData.geocode_success = null;
-            updateData.geocode_strategy_used = null;
-            updateData.latitude = null;
-            updateData.longitude = null;
-            updateData.geocode_display_name = null;
-        }
-
-        const { error } = await supabase
-            .from('usaw_meets')
-            .update(updateData)
-            .eq('meet_id', meetId);
-
-        if (error) {
-            throw new Error(`Update failed for meet_id ${meetId}: ${error.message}`);
-        }
-
-        log(`  ✅ Updated database: ${meetName}${coordinateData ? ' (with coordinates)' : ''}`);
-        return true;
-
-    } catch (error) {
-        log(`  ❌ Database update failed for ${meetName}: ${error.message}`);
-        return false;
-    }
-}
 
 // Main scraping function
 async function scrapeMeetAddresses() {
@@ -629,7 +539,11 @@ async function scrapeMeetAddresses() {
         log('='.repeat(60));
 
         // Get meets from database that need addresses
-        const meetsNeedingAddresses = await getMeetsNeedingAddresses();
+        const allMeets = await readPages(supabase, 'usaw_meets', 'meet_id',
+            'meet_id,Meet,Date,address,latitude,longitude');
+        const meetsNeedingAddresses = allMeets.filter(m => !m.address?.trim() ||
+            (m.latitude == null && m.longitude == null));
+        const ingest = createMeetIngestion(supabase, log);
 
         if (meetsNeedingAddresses.length === 0) {
             log('✅ All meets already have addresses - nothing to scrape');
@@ -660,29 +574,10 @@ async function scrapeMeetAddresses() {
             for (let i = 0; i < meetData.length; i++) {
                 const scrapedMeet = meetData[i];
 
-                // Find matching database meet using name + date
-                const dbMeet = meetsNeedingAddresses.find(m => {
-                    // Try exact name match first
-                    if (m.Meet === scrapedMeet.meet_name) return true;
-
-                    // Try case-insensitive name match
-                    if (m.Meet?.toLowerCase() === scrapedMeet.meet_name?.toLowerCase()) return true;
-
-                    // If we have date info, try name + date matching
-                    if (scrapedMeet.date_range && m.Date) {
-                        const scrapedYear = scrapedMeet.date_range.match(/202\d/)?.[0];
-                        const dbYear = m.Date.match(/202\d/)?.[0];
-
-                        if (scrapedYear && dbYear && scrapedYear === dbYear) {
-                            // Same year + similar name (case insensitive, trimmed)
-                            const scrapedNameClean = scrapedMeet.meet_name?.toLowerCase().trim();
-                            const dbNameClean = m.Meet?.toLowerCase().trim();
-                            if (scrapedNameClean === dbNameClean) return true;
-                        }
-                    }
-
-                    return false;
-                });
+                // Match against all events before checking eligibility. A recurring
+                // name alone must never select another year's competition.
+                const matched = matchEvent(allMeets, scrapedMeet);
+                const dbMeet = meetsNeedingAddresses.includes(matched) ? matched : null;
 
                 // Debug: show matching attempts
                 if (!dbMeet && i < 3) {
@@ -695,11 +590,12 @@ async function scrapeMeetAddresses() {
 🎯 Found database match: ${scrapedMeet.meet_name} (meet_id: ${dbMeet.meet_id})`);
 
                     // Try to expand and get address
-                    const addressInfo = await expandMeetAndGetAddress(i);
+                    const { addressInfo, targetHeader } = await expandMeetAndGetAddress(i, scrapedMeet) || {};
 
-                    if (addressInfo) {
+                    if (addressInfo || scrapedMeet.location) {
                         // Prepare address data
                         const addressData = {
+                            meet_name: scrapedMeet.meet_name,
                             address: addressInfo,
                             location: scrapedMeet.location,
                             date_range: scrapedMeet.date_range
@@ -708,7 +604,7 @@ async function scrapeMeetAddresses() {
                         // Try to extract Google Maps coordinates
                         let coordinateData = null;
                         try {
-                            coordinateData = await extractGoogleMapsCoordinates(page);
+                            if (addressInfo) coordinateData = await extractGoogleMapsCoordinates(page, targetHeader);
                             if (coordinateData) {
                                 log(`   📍 Extracted coordinates: ${coordinateData.latitude}, ${coordinateData.longitude}`);
                             } else {
@@ -720,7 +616,7 @@ async function scrapeMeetAddresses() {
                         }
 
                         // Update database with address and coordinates (if available)
-                        const success = await updateMeetAddress(dbMeet.meet_id, scrapedMeet.meet_name, addressData, coordinateData);
+                        const success = await ingest(dbMeet.meet_id, addressData, coordinateData);
                         if (success) {
                             updatedCount++;
                             // Remove from needs list to avoid processing again

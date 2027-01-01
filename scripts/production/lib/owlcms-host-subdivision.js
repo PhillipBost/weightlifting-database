@@ -22,7 +22,7 @@ const regions = {
 const clean = value => String(value ?? '').trim();
 const fold = value => clean(value).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
 const fields = ['host_subdivision_name', 'host_subdivision_code'];
-const snapshot = ['city', 'venue', 'country', 'host_country_code', 'latitude', 'longitude',
+const snapshot = ['uploader_selections', 'city', 'venue', 'country', 'host_country_code', 'latitude', 'longitude',
     'updated_at', 'geography_inference', ...fields];
 const columns = ['meet_id', ...snapshot, 'selectedCountry:uploader_selections->>host_country_code',
     'cleared:uploader_selections->cleared'].join(',');
@@ -52,7 +52,83 @@ function addressRegions(row, country) {
     // Australian addresses commonly omit the comma before the state.
     const suffix = country === 'AU' && clean(row.city).match(/^.+\s([A-Z]{2,3})\.?$/);
     if (suffix && Object.hasOwn(names, suffix[1])) matches.add(suffix[1]);
+    const province = country === 'CA' && clean(row.city).match(/\s([A-Z]{2})\s+[A-Z]\d[A-Z]\s?\d[A-Z]\d$/i);
+    if (province && Object.hasOwn(names, province[1].toUpperCase())) matches.add(province[1].toUpperCase());
     return [...matches];
+}
+
+function protectedHost(row) {
+    const g = row.geography_inference || {};
+    const cleared = row.cleared ?? row.uploader_selections?.cleared;
+    return Boolean(g.manual_override || g.subdivision_manual || g.subdivision_backfill?.manual_override ||
+        g.subdivision_applicable === false || (Array.isArray(cleared) && cleared.some(key =>
+            ['city','venue','country','host_country_code','latitude','longitude',...fields].includes(key))));
+}
+
+// Only peel off recognized address components. Keep the source alongside the
+// structured result so no later lookup needs to guess from a federation.
+function hostMunicipality(row) {
+    const raw = clean(row.city);
+    const selected = row.selectedCountry || row.uploader_selections?.host_country_code;
+    const codes = [row.host_country_code, selected, row.country].map(s => normalizeToIocCountryCode(s)).filter(Boolean);
+    const country = IOC_TO_ISO2_MAP[codes[0]];
+    const hold = reason => ({ city: null, reason });
+    if (protectedHost(row)) return hold('protected');
+    if (new Set(codes).size > 1) return hold('country_conflict');
+    const hints = addressRegions(row, country);
+    const knownRegion = row.host_subdivision_code?.split('-')[1];
+    const knownName = regions[country]?.[knownRegion];
+    if ((country && row.host_subdivision_code && !row.host_subdivision_code.startsWith(country + '-')) ||
+        (knownName && row.host_subdivision_name && fold(knownName) !== fold(row.host_subdivision_name)))
+        return hold('region_conflict');
+    const regionCode = hints.length ? country + '-' + hints[0] : null;
+    const regionName = hints.length ? regions[country][hints[0]] : null;
+    if (hints.length > 1 || (regionCode && row.host_subdivision_code && row.host_subdivision_code !== regionCode) ||
+        (regionName && row.host_subdivision_name && fold(row.host_subdivision_name) !== fold(regionName)))
+        return hold('region_conflict');
+
+    let value = raw.replace(/\s+/g, ' ');
+    if (!value) return hold('missing_city');
+    let postalCode = null, street = null;
+    if (country === 'CA') {
+        const postal = value.match(/(?:,\s*|\s+)([A-Z]\d[A-Z]\s?\d[A-Z]\d)$/i);
+        if (postal) {
+            postalCode = postal[1].toUpperCase();
+            value = value.slice(0, postal.index);
+        }
+    }
+    if (country === 'US' && hints.length) {
+        const postal = value.match(/\s+(\d{5}(?:-\d{4})?)$/);
+        if (postal) {
+            postalCode = postal[1];
+            value = value.slice(0, postal.index);
+        }
+    }
+    if (country === 'AU' && hints.length) value = value.replace(/\s+[A-Z]{2,3}\.?$/, '');
+    const parts = value.split(',').map(clean);
+    if (parts.length > 1) {
+        const last = parts.at(-1);
+        if (hints.length && addressRegions({city:'City, ' + last}, country).length) parts.pop();
+        else if (codes[0] && normalizeToIocCountryCode(last) === codes[0]) parts.pop();
+    }
+    if ((country === 'CA' || country === 'US') && parts.length === 2 &&
+        /^\d+\s+\D/.test(parts[0]) && (postalCode || regionCode)) {
+        street = parts.shift();
+        if (country === 'CA') parts[0] = parts[0].replace(/\s+(QC|ON|BC|AB|MB|NB|NL|NS|NT|NU|PE|SK|YT)$/i, '');
+    }
+    if (parts.length !== 1) return hold('ambiguous_address');
+    let city = parts[0];
+    const pair = city.match(/^(.+?)\s*-\s+(.+)$/);
+    if (pair && codes[0] && normalizeToIocCountryCode(pair[2]) === codes[0]) city = pair[1];
+    if (!city || /[\d;|]|^(?:unknown|none|n\/a|tbd|null)$/i.test(city) ||
+        (codes[0] && normalizeToIocCountryCode(city, {allowIso2:false}) === codes[0]) ||
+        (row.country && fold(city) === fold(row.country))) return hold('ambiguous_city');
+    if (country === 'CA') {
+        if (/^la\s?prairie$/i.test(city)) city = 'La Prairie';
+        if (/^st[.]?[- ]hyacinthe$/i.test(city)) city = 'Saint-Hyacinthe';
+        if (/^(?:st|saint)-michel-des-saints$/i.test(city)) city = 'Saint-Michel-des-Saints';
+    }
+    return { city, street, postalCode, regionName: regionName || knownName || null, regionCode, country };
 }
 
 async function resolveSubdivision(row, reverse = reverseGeocodeSubdivision, search = queryPhoton) {
@@ -60,15 +136,11 @@ async function resolveSubdivision(row, reverse = reverseGeocodeSubdivision, sear
     const result = (reason, patch = {}) => ({ reason, patch, duration_ms: Date.now() - start });
     const existing = row.geography_inference || {};
     if (fields.every(f => clean(row[f]))) return result('complete');
-    if (existing.manual_override || existing.subdivision_manual || existing.subdivision_backfill?.manual_override)
-        return result('manual');
     if (existing.subdivision_applicable === false) return result('inapplicable');
+    if (protectedHost(row)) return result('manual');
 
     const textCountry = normalizeToIocCountryCode(row.country);
     const selected = clean(row.selectedCountry ?? row.uploader_selections?.host_country_code);
-    const cleared = row.cleared ?? row.uploader_selections?.cleared;
-    if (Array.isArray(cleared) && cleared.some(key => ['host_country_code', ...fields].includes(key)))
-        return result('manual');
     const declared = clean(row.host_country_code) || selected;
     const host = declared ? normalizeToIocCountryCode(declared) : textCountry;
     const country = IOC_TO_ISO2_MAP[host];
@@ -147,7 +219,7 @@ async function saveIfUnchanged(db, row, patch) {
     for (const field of snapshot) {
         const value = row[field];
         query = value == null ? query.is(field, null)
-            : query.eq(field, field === 'geography_inference' ? JSON.stringify(value) : value);
+            : query.eq(field, ['geography_inference','uploader_selections'].includes(field) ? JSON.stringify(value) : value);
     }
     const { data, error } = await query.select('meet_id');
     if (error) throw new Error(error.message);
@@ -157,7 +229,7 @@ async function saveIfUnchanged(db, row, patch) {
 async function* publishedMeets(db, meetId, includePayload = false) {
     let cursor = null;
     for (;;) {
-        let query = db.from('owlcms_meets').select(columns + (includePayload ? ',rawCity:raw_payload->competition->>competitionCity,rawVenue:raw_payload->competition->>competitionSite' : ''))
+        let query = db.from('owlcms_meets').select(columns + (includePayload ? ',rawCity:raw_payload->competition->>competitionCity,rootCity:raw_payload->>city,rawVenue:raw_payload->competition->>competitionSite' : ''))
             .eq('status', 'published').order('meet_id').limit(includePayload ? 10 : 200);
         if (meetId != null) query = query.eq('meet_id', meetId);
         if (cursor != null) query = query.gt('meet_id', cursor);
@@ -170,4 +242,4 @@ async function* publishedMeets(db, meetId, includePayload = false) {
     }
 }
 
-module.exports = { resolveSubdivision, saveIfUnchanged, publishedMeets, coordinates };
+module.exports = { hostMunicipality, protectedHost, resolveSubdivision, saveIfUnchanged, publishedMeets, coordinates };

@@ -1,7 +1,7 @@
 const express = require('express');
 const { Pool, Client } = require('pg');
 const { generateAthlete, generateMeet } = require('./assembler');
-const { drainMeetShardQueue } = require('./lib/meet-shard-refresh');
+const { drainMeetShardQueue, startMeetShardRetryPoll } = require('./lib/meet-shard-refresh');
 require('dotenv').config();
 
 const app = express();
@@ -271,7 +271,9 @@ app.post('/refresh-meet', async (req, res) => {
     });
 });
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
+    const retryTimer = startMeetShardRetryPoll(runMeetShardDrain);
+    server.once('close', () => clearInterval(retryTimer));
     console.log(`[HTTP] Webhook listener active on port ${PORT}`);
     console.log(`[STORAGE] Target directory: ${process.env.OUTPUT_DIR || '/var/www/athlete-data'}`);
     startPostgresListener();

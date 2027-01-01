@@ -2,6 +2,21 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2026-12-31 (Eastern Standard Time)
+
+- International Weightlifting Federation imports now parse the country suffix separately, recover city names from original event cards and preserve populated locations on repeat imports. Olympic Weightlifting Competition Management System imports and publication sweeps separate recognizable host addresses from municipalities, keep original evidence for retries, respect manual corrections and require matching venue and municipality evidence for new coordinates. These backend changes require deployment. The owner verified 29 historical corrections across 22 meets and reported rebuilding their shards.
+- USA Weightlifting scrapers and geocoders now check competition dates, venue evidence, state boundaries and conflicting postal codes. They hold ambiguous locations, prevent city-only venue coordinates and clear stale elevations when points change. Verified manual venue coordinates can receive missing elevation without moving the point.
+- USA Weightlifting ingestion now imports completed meets before address collection and fills missing structured host geography independently of coordinate precision. Entry scraping, listing matching and both geocoders share normalization and preservation rules. A seven-day import check catches recent incomplete records. Existing populated geography, manual markers, direct coordinates and elevation are protected during normal ingestion.
+- Meet shard queue workers now delete only successfully built versions, coordinate concurrent builds and preserve newer enqueues. Five delayed retries precede manual review on the sixth failure. A fresh enqueue clears retry history. The listener and daemon poll every 30 seconds. This change requires the owner-run `migrations/add_meet_shard_retry_support.sql` migration and deployment of both workers.
+- The read-only meet geography preview now recognizes venue prefixes, preserves unit details and checks repeated localities for agreement. A malformed source no longer vetoes independently supported geography solely because parsing failed. The report identifies the source of each parsing problem. Production ingestion and historical records are unchanged.
+- The meet geography preview now loads the repository’s `.env` in database mode and supports paginated Supabase reads when `DATABASE_URL` is absent. Failed requests and detected incomplete reads stop the report.
+
+## [Added] - 2026-12-31 (Eastern Standard Time)
+
+- Added a conservative historical meet geography preview and an explicit owner-only PostgreSQL write mode. The writer rechecks source and target data under locks, fills only blank eligible fields, verifies the batch before commit and reports field-level changes and observed coverage. Supabase web requests remain preview-only. No historical execution or scheduled ingestion changes accompanied this implementation.
+- Expanded the read-only meet geography preview to evaluate single matched listings against their own addresses. It reports recovery classes, field sources, projected group coverage, primary exclusions and possible city spelling variants. Street and postal code conflicts now withhold only the disputed fields. No historical records or scheduled workflows changed.
+- Added a read-only USA Weightlifting meet geography preview with field-level evidence, conflict reporting and projected coverage by event year, level and geocoding strategy. Synthetic tests cover meet 7537, repeat runs and preservation of existing values. Production ingestion and stored records remain unchanged.
+
 ## [Fixed] - 2026-12-30 (Eastern Standard Time)
 
 - Open Weightlifting Competition Management System (OWLCMS) imports and post-publication geography sweeps now share host subdivision verification. The historical tool previews by default, reports coverage by country, and checks for concurrent corrections before filling missing values. Organization and competition scope do not determine physical location.

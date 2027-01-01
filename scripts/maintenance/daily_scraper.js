@@ -57,7 +57,11 @@ async function main() {
         // Step 2: Wait 10 seconds
         await delay(10);
 
-        // Step 3: Run address scraper (New Step)
+        // Insert completed meets before the address scraper looks them up.
+        await runScript('scripts/production/database-importer.js', args);
+        if (args.includes('--dry-run') || args.includes('-d') || process.env.DRY_RUN === 'true') return;
+
+        // Step 3: Run address scraper
         console.log('\n📍 Step 3: Running Meet Address Scraper...');
         // Pass the same args (e.g., --date=...) to the address scraper
         await runScript('scripts/production/meet-address-scraper.js', args);
@@ -65,9 +69,6 @@ async function main() {
         // Step 4: Run geocoder (New Step)
         console.log('\n🌍 Step 4: Running Geocoder...');
         await runScript('scripts/geographic/geocode-and-import.js');
-
-        // Step 5: Import to database
-        await runScript('scripts/production/database-importer.js', args);
 
         // Step 6: Pipeline Handoff - Reimport & WSO Backfill
         const scrapedMeetsPath = 'output/scraped_meets.json';

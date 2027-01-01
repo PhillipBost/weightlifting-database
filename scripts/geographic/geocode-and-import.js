@@ -11,6 +11,10 @@ require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
 const { createClient } = require('@supabase/supabase-js');
+const { createMeetIngestion, reconcileRecentImports, geocodePatch, updateCurrentMeet, protectedMeet, canFillElevation } =
+    require('./meet-geography-reconciler');
+const { dateIssue, geocoderIssue, venue } = require('./lib/meet-geography-validation');
+const { parseLocation } = require('./lib/meet-geography-normalizer');
 const { assignWSOGeography } = require('./wso-assignment-engine');
 const { validateWSOAssignment, preventContamination } = require('./wso-validation-engine');
 
@@ -31,25 +35,6 @@ function log(message) {
 
     console.log(message);
     fs.appendFileSync(LOG_FILE, logMessage);
-}
-
-// Parse address into components (improved intelligent parsing)
-function parseAddress(rawAddress) {
-    // Import the intelligent parsing function
-    const { parseAddressIntelligently } = require('./fix-address-parsing');
-
-    // Use the new intelligent parsing algorithm
-    const parsed = parseAddressIntelligently(rawAddress);
-
-    // Return in the expected format for compatibility
-    return {
-        address: rawAddress,
-        street_address: parsed.street_address,
-        city: parsed.city,
-        state: parsed.state,
-        zip_code: parsed.zip_code,
-        country: parsed.country
-    };
 }
 
 // Remove suite/apartment information from address (improved to handle more patterns)
@@ -316,6 +301,7 @@ async function geocodeAddress(rawAddress) {
                         latitude: lat,
                         longitude: lng,
                         display_name: result.display_name,
+                        address_details: result.address,
                         precision_score: precision,
                         state_extracted: extractedState,
                         state_from_address: stateOnly,
@@ -420,22 +406,9 @@ function calculateAddressPrecision(address, displayName) {
 }
 
 // Update a single meet record with geocoded data
-async function updateMeetWithGeocode(meetId, geocodeData) {
-    try {
-        const { error } = await supabase
-            .from('usaw_meets')
-            .update(geocodeData)
-            .eq('meet_id', meetId);
-
-        if (error) {
-            throw new Error(`Update failed for meet_id ${meetId}: ${error.message}`);
-        }
-
-        return true;
-    } catch (error) {
-        log(`  ❌ Database update failed for meet_id ${meetId}: ${error.message}`);
-        return false;
-    }
+async function updateMeetWithGeocode(meet, geocodeData) {
+    return updateCurrentMeet(supabase, meet,
+        geocodePatch(meet, geocodeData, process.argv.includes('--retry-low-precision')));
 }
 
 // Determine if a meet's geocoding should be updated based on accuracy (from club-geocoder.js)
@@ -474,7 +447,7 @@ function shouldUpdateGeocode(meet) {
 async function getMeetsNeedingGeocode() {
     try {
         log('📊 Querying database for meets that need geocoding...');
-        log('   Filtering: geocode_precision_score ≤ 3 or NULL');
+        log('   Selecting missing coordinate pairs and explicitly requested low-precision retries');
 
         let allMeets = [];
         let from = 0;
@@ -483,7 +456,8 @@ async function getMeetsNeedingGeocode() {
         while (true) {
             const { data, error } = await supabase
                 .from('usaw_meets')
-                .select('meet_id, Meet, address, latitude, longitude, geocode_success, geocode_precision_score, geocode_display_name, Date')
+                .select('*')
+                .order('meet_id')
                 .not('address', 'is', null)
                 .neq('address', '')
                 // OPTIMIZATION: By default, only get meets that have NEVER been geocoded or failed completely.
@@ -491,8 +465,8 @@ async function getMeetsNeedingGeocode() {
                 // without a better address, and it wastes massive amounts of API time.
                 // To retry low precision matches, use the --retry-low-precision flag.
                 .or(process.argv.includes('--retry-low-precision')
-                    ? 'geocode_precision_score.is.null,geocode_precision_score.lte.3,geocode_success.is.false'
-                    : 'geocode_precision_score.is.null,geocode_success.is.false')
+                    ? 'and(latitude.is.null,longitude.is.null),geocode_precision_score.lte.3'
+                    : 'and(latitude.is.null,longitude.is.null)')
                 .range(from, from + pageSize - 1);
 
             if (error) {
@@ -535,7 +509,8 @@ async function getMeetsMissingElevation() {
         while (true) {
             const { data, error } = await supabase
                 .from('usaw_meets')
-                .select('meet_id, Meet, latitude, longitude, elevation_meters')
+                .select('*')
+                .order('meet_id')
                 .not('latitude', 'is', null)
                 .not('longitude', 'is', null)
                 .is('elevation_meters', null)
@@ -576,13 +551,13 @@ async function geocodeAndImport() {
         log('🌍 Starting geocoding and import process...');
         log('='.repeat(60));
 
-        // Get meets from database that need geocoding
+        // A successful coordinate lookup never implies a complete address.
+        const ingest = createMeetIngestion(supabase, log);
+        const days = Number(process.env.MEET_GEOGRAPHY_LOOKBACK_DAYS || 7);
+        if (!Number.isInteger(days) || days <= 0) throw new Error('Invalid geographic lookback');
+        const since = new Date(Date.now() - days * 86400000).toISOString();
+        await reconcileRecentImports(supabase, ingest, since);
         const meetsNeedingGeocode = await getMeetsNeedingGeocode();
-
-        if (meetsNeedingGeocode.length === 0) {
-            log('✅ All meets with addresses already have geocoding - nothing to process');
-            return { total: 0, processed: 0, success: 0, failures: 0 };
-        }
 
         let successCount = 0;
         let failureCount = 0;
@@ -592,6 +567,17 @@ async function geocodeAndImport() {
         // Process each meet that needs geocoding
         for (let i = 0; i < meetsNeedingGeocode.length; i++) {
             const meet = meetsNeedingGeocode[i];
+            const place = venue(meet);
+            if (dateIssue(meet) || place.issue || !place.street_address || !place.city || !place.state) {
+                log('Venue or date unresolved, skipping geocode for ' + meet.meet_id);
+                skipCount++;
+                continue;
+            }
+            if (protectedMeet(meet) || ((meet.latitude != null || meet.longitude != null) &&
+                !process.argv.includes('--retry-low-precision'))) {
+                skipCount++;
+                continue;
+            }
             const progress = `${i + 1}/${meetsNeedingGeocode.length}`;
 
             log(`
@@ -605,6 +591,12 @@ async function geocodeAndImport() {
 
                 // Still geocode but don't assign WSO
                 const geocodeResult = await geocodeAddress(meet.address);
+                const issue = geocoderIssue(meet, geocodeResult);
+                if (issue) {
+                    log('Geocode held for review: ' + meet.meet_id + ' ' + issue);
+                    await sleep(NOMINATIM_DELAY);
+                    continue;
+                }
 
                 if (geocodeResult.success) {
                     // Fetch elevation
@@ -613,7 +605,6 @@ async function geocodeAndImport() {
                     const updateData = {
                         latitude: geocodeResult.latitude,
                         longitude: geocodeResult.longitude,
-                        state: geocodeResult.state_extracted || null,
                         geocode_display_name: geocodeResult.display_name,
                         geocode_precision_score: geocodeResult.precision_score,
                         geocode_success: true,
@@ -624,7 +615,7 @@ async function geocodeAndImport() {
                         // Note: is_international_event column not in schema yet
                     };
 
-                    await updateMeetWithGeocode(meet.meet_id, updateData);
+                    await updateMeetWithGeocode(meet, updateData);
                     log(`  ✅ Geocoded international event (no WSO assigned)`);
                 }
 
@@ -641,10 +632,16 @@ async function geocodeAndImport() {
             }
 
             // Parse address components
-            const addressComponents = parseAddress(meet.address);
+            const addressComponents = parseLocation(meet.address) || {};
 
             // Geocode address
             const geocodeResult = await geocodeAddress(meet.address);
+            const issue = geocoderIssue(meet, geocodeResult);
+            if (issue) {
+                log('Geocode held for review: ' + meet.meet_id + ' ' + issue);
+                await sleep(NOMINATIM_DELAY);
+                continue;
+            }
 
             let wsoGeography = null;
             if (geocodeResult.success) {
@@ -732,10 +729,8 @@ async function geocodeAndImport() {
 
             // Prepare data for database update
             const updateData = {
-                ...addressComponents,
                 latitude: geocodeResult.success ? geocodeResult.latitude : null,
                 longitude: geocodeResult.success ? geocodeResult.longitude : null,
-                state: geocodeResult.success && geocodeResult.state_extracted ? geocodeResult.state_extracted : addressComponents.state,
                 geocode_display_name: geocodeResult.success ? geocodeResult.display_name : null,
                 geocode_precision_score: geocodeResult.success ? geocodeResult.precision_score : null,
                 geocode_strategy_used: geocodeResult.success ? `attempt_${geocodeResult.attempt}` : null,
@@ -749,7 +744,7 @@ async function geocodeAndImport() {
             };
 
             // Update database immediately
-            const success = await updateMeetWithGeocode(meet.meet_id, updateData);
+            const success = await updateMeetWithGeocode(meet, updateData);
             if (success) {
                 updatedCount++;
                 log(`  ✅ Updated database for meet_id ${meet.meet_id}`);
@@ -773,6 +768,7 @@ async function geocodeAndImport() {
         if (meetsMissingElevation.length > 0) {
             for (let i = 0; i < meetsMissingElevation.length; i++) {
                 const meet = meetsMissingElevation[i];
+                if (!canFillElevation(meet)) continue;
                 const progress = `${i + 1}/${meetsMissingElevation.length}`;
 
                 log(`\n🔄 [${progress}] Fetching elevation: ${meet.Meet} (meet_id: ${meet.meet_id})`);
@@ -791,7 +787,7 @@ async function geocodeAndImport() {
                         elevation_fetched_at: new Date().toISOString()
                     };
 
-                    const success = await updateMeetWithGeocode(meet.meet_id, updateData);
+                    const success = await updateMeetWithGeocode(meet, updateData);
                     if (success) {
                         log(`  ✅ Updated elevation for meet_id ${meet.meet_id}`);
                     }

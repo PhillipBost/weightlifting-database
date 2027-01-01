@@ -56,7 +56,8 @@ function mockClient(rows) {
         return {
             select() { return this; }, order() { return this; }, limit() { return this; },
             gt(k, v) { filters.push(row => row[k] > v); return this; },
-            eq(k, v) { filters.push(row => (k === 'geography_inference' ? JSON.stringify(row[k]) : row[k]) === v); return this; },
+            eq(k, v) { filters.push(row => (['geography_inference','uploader_selections'].includes(k)
+                ? JSON.stringify(row[k]) : row[k]) === v); return this; },
             is(k) { filters.push(row => row[k] == null); return this; },
             update(patch) { write = patch; return this; },
             then(done) {
@@ -113,4 +114,37 @@ test('targeted and batch sweeps fill subdivisions without re-geocoding confirmed
     await sweep();
     expect(rows[1].host_subdivision_code).toBe('CA-QC');
     expect(geocode).not.toHaveBeenCalled();
+    const rawCity = '3055 Bd Rome, Brossard, QC J4Y 1S9';
+    rows.push({ ...base, meet_id:48, rawCity, city:rawCity },
+        { ...base, meet_id:49, rawCity, city:rawCity, uploader_selections:{cleared:['city']} },
+        { ...base, meet_id:50, rawCity, city:rawCity, geography_inference:{manual_override:true} },
+        { ...base, meet_id:51, rawCity, city:'Brossard', latitude:45.45, longitude:-73.45,
+            host_subdivision_code:'CA-QC', host_subdivision_name:'Québec' });
+    await sweep();
+    expect(rows[2]).toMatchObject({city:'Brossard',host_subdivision_code:'CA-QC',
+        geography_inference:{competition_city_raw:rawCity,note:'preserve'}});
+    expect(rows[3].city).toBe(rawCity);
+    expect(rows[4].city).toBe(rawCity);
+    expect(geocode).toHaveBeenCalledTimes(1);
+    geocode.mockResolvedValueOnce({latitude:45.45,longitude:-73.45,provider:'test'});
+    await sweep();
+    expect(geocode.mock.calls[1][0]).toMatchObject({venue:'3055 Bd Rome',postalCode:'J4Y 1S9',city:'Brossard'});
+    expect(rows[2].latitude).toBe(45.45);
+    const snapshot = structuredClone(rows);
+    await sweep();
+    expect(geocode).toHaveBeenCalledTimes(2);
+    expect(rows).toEqual(snapshot);
+    rows.push({ ...base, meet_id:52, city:'Calgary, AB', rawCity:'Calgary, AB',
+        latitude:51.15,longitude:-114,host_subdivision_name:'Alberta',host_subdivision_code:'CA-AB' });
+    await sweep();
+    expect(rows.at(-1).city).toBe('Calgary, AB');
+    await sweep({meetId:52});
+    expect(rows.at(-1).city).toBe('Calgary');
+});
+
+test('an uploader clearing a field during lookup prevents saving stale evidence',async()=>{
+    const read = {...base,uploader_selections:{host_country_code:'CAN'}};
+    const changed = {...read,uploader_selections:{host_country_code:'CAN',cleared:['city']}};
+    expect(await saveIfUnchanged(mockClient([changed]),read,{city:'La Prairie'})).toBe(false);
+    expect(changed.city).toBe(base.city);
 });

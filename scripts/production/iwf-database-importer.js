@@ -850,6 +850,9 @@ async function importEventToDatabase(eventId, year, eventDate, options = {}) {
             if (!meetMetadata.location_country && sm.location_country) {
                 meetMetadata.location_country = sm.location_country;
             }
+            if (!meetMetadata.location_text && sm.location_text) {
+                meetMetadata.location_text = sm.location_text;
+            }
             console.log(`✓ Synchronized authentic meet metadata: "${meetMetadata.Meet}" (${meetMetadata.Date || 'Date N/A'}), Location: ${meetMetadata.location_city || 'N/A'}, ${meetMetadata.location_country || 'N/A'}`);
         }
 

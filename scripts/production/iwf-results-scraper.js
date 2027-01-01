@@ -983,7 +983,8 @@ async function discoverEventCardMetadata(browserInstance, eventId, year, endpoin
                     event_name: found.event_name,
                     date: found.date,
                     location: found.location,
-                    location_city: found.location_city,
+                    location_city: require('./lib/iwf-location').parseEventCity(
+                        found.location, found.location_country, found.location_city),
                     location_country: found.location_country
                 };
             }
@@ -1013,12 +1014,11 @@ async function discoverEventCardMetadata(browserInstance, eventId, year, endpoin
             const cards = Array.from(document.querySelectorAll('a.card, .event-card, .card'));
             for (const card of cards) {
                 const href = card.getAttribute('href') || '';
-                if (href.includes(`event_id=${targetId}`)) {
+                if (new URL(href, document.baseURI).searchParams.get('event_id') === targetId) {
                     const titleElem = card.querySelector('p.title span.text, .title');
                     const normalTexts = card.querySelectorAll('p.normal__text');
                     const dateText = normalTexts[0] ? normalTexts[0].textContent.trim() : null;
 
-                    let city = null;
                     let country = null;
                     let locationText = null;
 
@@ -1027,9 +1027,6 @@ async function discoverEventCardMetadata(browserInstance, eventId, year, endpoin
                         const strongElem = normalTexts[1].querySelector('strong');
                         if (strongElem) {
                             country = strongElem.textContent.trim();
-                            city = locationText.replace(country, '').replace(',', '').trim();
-                        } else {
-                            city = locationText;
                         }
                     }
 
@@ -1037,7 +1034,6 @@ async function discoverEventCardMetadata(browserInstance, eventId, year, endpoin
                         event_name: titleElem ? titleElem.textContent.trim() : null,
                         date: dateText,
                         location: locationText,
-                        location_city: city,
                         location_country: country
                     };
                 }
@@ -1046,6 +1042,8 @@ async function discoverEventCardMetadata(browserInstance, eventId, year, endpoin
         }, String(eventId));
 
         if (cardData) {
+            cardData.location_city = require('./lib/iwf-location').parseEventCity(
+                cardData.location, cardData.location_country);
             log(`✓ Discovered event card: "${cardData.event_name}" (${cardData.date}), Location: ${cardData.location || 'N/A'}`);
 
             // Persist discovered event into output/iwf_events_YYYY.json cache
