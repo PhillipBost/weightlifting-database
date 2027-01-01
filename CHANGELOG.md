@@ -4,6 +4,7 @@ All notable changes to the Weightlifting Database project will be documented in 
 
 ## [Fixed] - 2027-01-01 (Eastern Standard Time)
 
+- Open Weightlifting Competition Management System subdivision resolution now recognizes Santo Domingo de Guzmán and the Arabic name for Riyadh within their respective host countries. It treats Paraguay’s two capital district labels as equivalent. Only Santo Domingo may ignore a missing search label, and populated results must agree with the reverse lookup and district code. Recorded responses for meets 45, 41 and 40 passed local tests. Deployment and production retries are pending.
 - Restored the missing `approved_separate` action in the production Open Weightlifting Competition Management System review audit constraint. The owner applied `migrations/fix_owlcms_review_audit_action_check.sql` and reported a successful rerun of `tests/owlcms-review-selections.sql`. The test rolls back its simulated publication. Worker deployment, live archive verification and shard regeneration remain pending.
 
 ## [Added] - 2026-12-31 (Eastern Standard Time)

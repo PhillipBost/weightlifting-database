@@ -50,6 +50,117 @@ test('requires agreement between locality, country, and subdivision evidence', a
     expect((await resolveSubdivision(lookup, async () => match, ambiguous)).patch).toEqual({});
 });
 
+// Recorded Photon properties and Nominatim replies from the production diagnostic.
+const international = [
+    {
+        row: {meet_id:45, city:'Santo Domingo', country:'República Dominicana', host_country_code:'DOM',
+            venue:'Santo Domingo 2026', latitude:18.4713858, longitude:-69.8918436},
+        hits: [
+            {name:'Santo Domingo', state:'Distrito Nacional', countrycode:'DO'},
+            {name:'Santo Domingo', countrycode:'DO'},
+            {name:'Banco Central de la República Dominicana', city:'Santo Domingo', state:'Distrito Nacional', countrycode:'DO'}
+        ],
+        point: {subdivision_code:'DO-01', subdivision_name:'Distrito Nacional', country_code:'DO',
+            country_name:'República Dominicana', provider:'nominatim_reverse',
+            display_name:'Santo Domingo de Guzmán, Distrito Nacional, 03201, República Dominicana'}
+    },
+    {
+        row: {meet_id:41, city:'Riyadh', country:'السعودية', host_country_code:'KSA',
+            venue:'Boulevard Arena', latitude:24.7471687, longitude:46.7623279},
+        hits: [
+            {name:'الرياض', state:'منطقة الرياض', countrycode:'SA'},
+            {name:'منطقة الرياض', countrycode:'SA'},
+            {name:'Aramco Riyadh Refinery', state:'منطقة الرياض', countrycode:'SA'}
+        ],
+        point: {subdivision_code:'SA-01', subdivision_name:'منطقة الرياض', country_code:'SA',
+            country_name:'السعودية', provider:'nominatim_reverse',
+            display_name:'الرياض, محافظة الرياض, منطقة الرياض, 12643, السعودية'}
+    },
+    {
+        row: {meet_id:40, city:'Asunción', country:'Paraguay', host_country_code:'PAR',
+            venue:null, latitude:-25.2800459, longitude:-57.6343814},
+        hits: [
+            {name:'Asunción', city:'Asunción', state:'Distrito Capital de Paraguay', countrycode:'PY'},
+            {name:'Banco Central del Paraguay', city:'Asuncion', state:'Distrito Capital de Paraguay', countrycode:'PY'},
+            {name:'Templo de Asunción, Paraguay', city:'Asunción', state:'Distrito Capital de Paraguay', countrycode:'PY'}
+        ],
+        point: {subdivision_code:'PY-ASU', subdivision_name:'Distrito Capital', country_code:'PY',
+            country_name:'Paraguay / Paraguái', provider:'nominatim_reverse',
+            display_name:'Asunción, Distrito Capital, Región Oriental, Paraguay / Paraguái'}
+    }
+];
+
+const features = hits => async () => hits.map(properties => ({properties}));
+describe.each(international)('subdivision evidence for $row.city', ({row, hits, point}) => {
+    test('resolves once and leaves the municipality and coordinates unchanged', async () => {
+        const before = structuredClone(row);
+        const reverse = jest.fn().mockResolvedValue(point);
+        const result = await resolveSubdivision(row, reverse, features(hits));
+        expect(reverse).toHaveBeenCalledWith(row.latitude, row.longitude, point.country_code);
+        expect(result).toMatchObject({reason:'resolved', patch:{
+            host_subdivision_code:point.subdivision_code, host_subdivision_name:point.subdivision_name,
+            geography_inference:{subdivision_resolution:{provider:point.provider}}
+        }});
+        expect({...row, ...result.patch}).toMatchObject(before);
+        expect(row).toEqual(before);
+        expect(await resolveSubdivision({...row, ...result.patch}, reverse, features(hits)))
+            .toMatchObject({reason:'complete', patch:{}});
+        expect(reverse).toHaveBeenCalledTimes(1);
+    });
+
+    test('requires unanimous populated evidence and independent reverse confirmation', async () => {
+        for (const candidates of [hits.map(p => ({...p, state:null})),
+            [...hits, {...hits[0], state:'Conflicting region'}],
+            hits.map(p => ({...p, countrycode:'CA'}))]) {
+            const reverse = jest.fn().mockResolvedValue(point);
+            expect((await resolveSubdivision(row, reverse, features(candidates))).patch).toEqual({});
+            expect(reverse).not.toHaveBeenCalled();
+        }
+        for (const result of [null, {...point, country_code:'CA'}, {...point, display_name:'Other city, Country'},
+            {...point, subdivision_name:'Conflicting region'}, {...point, subdivision_code:point.country_code + '-99'}]) {
+            expect((await resolveSubdivision(row, async () => result, features(hits))).patch).toEqual({});
+        }
+    });
+
+    test('respects manual corrections, clears and conflicting existing evidence', async () => {
+        for (const override of [{geography_inference:{manual_override:true}},
+            {uploader_selections:{cleared:['host_subdivision_code']}}, {selectedCountry:'CAN'},
+            {host_subdivision_name:'Other region'}, {host_subdivision_code:point.country_code + '-99'}]) {
+            expect((await resolveSubdivision({...row, ...override}, async () => point, features(hits))).patch).toEqual({});
+        }
+    });
+});
+
+test('Riyadh cannot match just a business containing its name or a region label', async () => {
+    const {row, hits, point} = international[1];
+    expect((await resolveSubdivision(row, async () => point, features(hits.slice(1)))).patch).toEqual({});
+});
+
+test('Paraguay aliases can fill a missing code without replacing an existing equivalent label', async () => {
+    const {row, hits, point} = international[2];
+    const result = await resolveSubdivision({...row, host_subdivision_name:hits[0].state},
+        async () => point, features([...hits, {...hits[0], state:'Distrito Capital'}]));
+    expect(result.patch.host_subdivision_code).toBe('PY-ASU');
+    expect(result.patch).not.toHaveProperty('host_subdivision_name');
+});
+
+test.each([
+    ['Santo Domingo', 'Santo Domingo', 'Santo Domingo de Guzmán', 'District', 'District'],
+    ['Riyadh', 'الرياض', 'Riyadh', 'District', 'District'],
+    ['Asunción', 'Asunción', 'Asunción', 'Distrito Capital de Paraguay', 'Distrito Capital']
+])('does not apply aliases for %s outside their host country', async (city, name, reverseCity, state, region) => {
+    const row = {...lookup, city, country:'Mexico', host_country_code:'MEX'};
+    const point = {country_code:'MX', subdivision_code:'MX-CMX', subdivision_name:region,
+        display_name:reverseCity + ', ' + region + ', Mexico'};
+    const result = await resolveSubdivision(row, async () => point, features([{name, countrycode:'MX', state}]));
+    expect(result.patch).toEqual({});
+});
+
+test('unlabelled results still block unrelated localities', async () => {
+    const candidates = async () => [place('Québec'), place(null)];
+    expect((await resolveSubdivision(lookup, async () => match, candidates)).reason).toBe('ambiguous_location');
+});
+
 function mockClient(rows) {
     return { from() {
         let write;

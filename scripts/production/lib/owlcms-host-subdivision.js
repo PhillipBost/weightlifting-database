@@ -131,6 +131,19 @@ function hostMunicipality(row) {
     return { city, street, postalCode, regionName: regionName || knownName || null, regionCode, country };
 }
 
+// Compare complete locality labels within a host country. Keep the published city intact.
+function localityKey(country, value) {
+    const key = fold(value);
+    if (country === 'DO' && key === 'santo domingo de guzman') return 'santo domingo';
+    if (country === 'SA' && key === 'الرياض') return 'riyadh';
+    return key;
+}
+
+function subdivisionKey(country, value) {
+    const key = fold(value);
+    return country === 'PY' && key === 'distrito capital de paraguay' ? 'distrito capital' : key;
+}
+
 async function resolveSubdivision(row, reverse = reverseGeocodeSubdivision, search = queryPhoton) {
     const start = Date.now();
     const result = (reason, patch = {}) => ({ reason, patch, duration_ms: Date.now() - start });
@@ -160,7 +173,7 @@ async function resolveSubdivision(row, reverse = reverseGeocodeSubdivision, sear
         provider = 'host_address';
     } else {
         if (!coordinates(row)) return result('missing_coordinates');
-        const locality = fold(city.split(',')[0]);
+        const locality = localityKey(country, city.split(',')[0]);
         if (!locality || locality.split(/\s*-\s*/).every(p => normalizeToIocCountryCode(p) === host))
             return result('ambiguous_location');
         // A single search hit for a city alone cannot distinguish namesakes.
@@ -173,8 +186,11 @@ async function resolveSubdivision(row, reverse = reverseGeocodeSubdivision, sear
             const states = new Set((candidates || []).map(feature => feature.properties)
                 .filter(p => p?.countrycode?.toUpperCase() === country &&
                     (country !== 'US' || fold(p.name) === fold(venue)) &&
-                    [p.city, p.name].some(value => fold(value) === locality))
-                .map(p => fold(p.state)));
+                    [p.city, p.name].some(value => localityKey(country, value) === locality))
+                .map(p => subdivisionKey(country, p.state)));
+            // Photon also returns an unlabelled Santo Domingo. Only accept a
+            // populated consensus corroborated by the district and code below.
+            if (country === 'DO' && locality === 'santo domingo') states.delete('');
             if (states.size !== 1 || states.has('')) return result('ambiguous_location');
             [searchRegion] = states;
             match = await reverse(row.latitude, row.longitude, country);
@@ -183,7 +199,7 @@ async function resolveSubdivision(row, reverse = reverseGeocodeSubdivision, sear
         }
         if (!match) return result('no_verified_match');
         if (match.country_code !== country) return result('country_conflict');
-        const parts = fold(match.display_name).split(',').map(clean);
+        const parts = clean(match.display_name).split(',').map(part => localityKey(country, part));
         if (!parts.slice(0, -1).includes(locality)) return result('locality_conflict');
         code = clean(match.subdivision_code);
         name = clean(match.subdivision_name);
@@ -197,12 +213,21 @@ async function resolveSubdivision(row, reverse = reverseGeocodeSubdivision, sear
         }
         if (!name || !/^[A-Z]{2}-[A-Z0-9]{1,3}$/.test(code) || !code.startsWith(country + '-'))
             return result('incomplete_match');
-        if (fold(name) !== searchRegion) return result('region_conflict');
+        if (subdivisionKey(country, name) !== searchRegion) return result('region_conflict');
+        if (country === 'DO' && locality === 'santo domingo' &&
+            (code !== 'DO-01' || searchRegion !== 'distrito nacional')) return result('region_conflict');
+        if (country === 'SA' && locality === 'riyadh' && code !== 'SA-01') return result('region_conflict');
+        if (country === 'PY' && searchRegion === 'distrito capital') {
+            if (code !== 'PY-ASU') return result('region_conflict');
+            name = 'Distrito Capital';
+        }
     }
     const patch = {};
     for (const [field, value] of Object.entries({ host_subdivision_code: code, host_subdivision_name: name })) {
         if (!clean(row[field])) patch[field] = value;
-        else if (fold(row[field]) !== fold(value)) return result('existing_conflict');
+        else if (field === 'host_subdivision_name'
+            ? subdivisionKey(country, row[field]) !== subdivisionKey(country, value)
+            : fold(row[field]) !== fold(value)) return result('existing_conflict');
     }
     patch.geography_inference = { ...existing, subdivision_resolution: {
         provider, country_code: country, subdivision_code: code, subdivision_name: name,
