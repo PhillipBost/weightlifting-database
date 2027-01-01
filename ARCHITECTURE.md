@@ -159,6 +159,9 @@ Every cross-federation link must adhere to universal demographic anchoring `(gen
    - **Zero rows** may be written to `public.owlcms_lifters` or `public.owlcms_meet_results` during a quarantine hold.
 
 2. **Triage Resolution Lifecycle**:
+   - **Production review schema**. As of 2027-01-01 (Eastern Standard Time), the owner verified the optional review selections parameter, service access and the corrected audit constraint. Older installations missing `approved_separate` use `migrations/fix_owlcms_review_audit_action_check.sql` to match the canonical review queue migration. The owner reported that `tests/owlcms-review-selections.sql` passed after the correction. Its simulated publication rolls back and does not verify deployed worker or archive behavior.
+   - **Review selections**. The owner applies `migrations/add_owlcms_review_uploader_selections.sql` after `migrations/add_owlcms_review_queue.sql`. The server submits the direct-upload object as optional `p_uploader_selections` to `public.submit_owlcms_review_request`. The nullable binary JavaScript Object Notation (JSONB) column `public.owlcms_review_requests.uploader_selections` stores it independently of the archived file and hashes. Omitted or null input leaves the field null. The submission response is unchanged.
+   - **Separate-meet integration contract**. Read the saved object with the authorized review request by `request_id`. Pass it to the municipality parser and copy it to the staged meet's `uploader_selections`. A cleared host country overrides its selected code. A cleared city stays null. Clearing a subdivision preserves a valid municipality. Legacy null selections use the file alone. Keep parent revision checks, hashes and approval replay handling intact. The approval procedure records the staged meet identifier and does not stage the child itself.
    - **Reject & Delete**: Deletes staged metadata and removes the `.json.gz` file from `owlcms-archives`.
    - **Reject & Blacklist Hash**: Stores the `raw_payload_hash` in the rejected signatures index to automatically reject future duplicate uploads at the gateway.
    - **Accept & Ingest**: Triggers the insertion of athletes into `owlcms_lifters` and appearances into `owlcms_meet_results`, followed by cross-federation alias linking.
@@ -166,6 +169,7 @@ Every cross-federation link must adhere to universal demographic anchoring `(gen
 3. **Post-Ingestion Pipeline & Concurrency**:
    - Triggered either via API (`POST /api/pipeline/run`) or event-driven PostgreSQL notifications (`pg_notify('owlcms_pipeline_event')`).
    - Enforced by a Singleton Mutex Lock with live process verification and stale-lock timeout (`scripts/production/run-owlcms-pipeline.js`).
+   - Each geocoding sweep and applied host subdivision backfill requests one archive refresh if any published meet geography writes succeeded, even if later rows fail. Set `REVALIDATION_ORIGIN` to the frontend Hypertext Transfer Protocol Secure (HTTPS) origin without a path. The worker sends `POST /api/revalidate` with `{"path":"/archive"}` and `x-revalidate-secret` from `REVALIDATION_SECRET` or, if blank, `OWLCMS_API_KEY`. Redirects are blocked. Failures and five-second timeouts produce warnings and leave saved corrections intact. This refresh runs independently of later shard generation.
    - Overlapping meet imports never spawn duplicate runners; the active process executes a self-draining loop until all `PENDING` lifters across all newly uploaded meets are linked.
 
 4. **Change-Triggered Automation Daemon**:

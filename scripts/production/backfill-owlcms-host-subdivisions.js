@@ -16,26 +16,31 @@ async function backfill(db, apply = false, reverse) {
     const after = Object.create(null);
     let changed = 0;
     let failed = 0;
-    for await (const row of publishedMeets(db)) {
-        count(before, row);
-        const { reason, patch, duration_ms } = await resolveSubdivision(row, reverse);
-        if (reason !== 'complete') {
-            console.log(row.meet_id, reason, patch.host_subdivision_name, patch.host_subdivision_code, duration_ms, 'ms');
-        }
-        if (reason === 'resolved') {
-            try {
-                if (!apply || await saveIfUnchanged(db, row, patch)) {
-                    changed++;
-                } else {
-                    failed++;
-                    console.warn('Concurrent change, skipped', row.meet_id);
-                }
-            } catch (error) {
-                failed++;
-                console.error('Write failed', row.meet_id, error.message);
+    const { revalidateArchive } = require('./lib/revalidate-archive');
+    try {
+        for await (const row of publishedMeets(db)) {
+            count(before, row);
+            const { reason, patch, duration_ms } = await resolveSubdivision(row, reverse);
+            if (reason !== 'complete') {
+                console.log(row.meet_id, reason, patch.host_subdivision_name, patch.host_subdivision_code, duration_ms, 'ms');
             }
+            if (reason === 'resolved') {
+                try {
+                    if (!apply || await saveIfUnchanged(db, row, patch)) {
+                        changed++;
+                    } else {
+                        failed++;
+                        console.warn('Concurrent change, skipped', row.meet_id);
+                    }
+                } catch (error) {
+                    failed++;
+                    console.error('Write failed', row.meet_id, error.message);
+                }
+            }
+            if (!apply) count(after, { ...row, ...patch });
         }
-        if (!apply) count(after, { ...row, ...patch });
+    } finally {
+        if (apply && changed) await revalidateArchive();
     }
     if (apply) {
         for await (const row of publishedMeets(db)) count(after, row);

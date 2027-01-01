@@ -2,7 +2,19 @@
 
 All notable changes to the Weightlifting Database project will be documented in this file.
 
+## [Fixed] - 2027-01-01 (Eastern Standard Time)
+
+- Restored the missing `approved_separate` action in the production Open Weightlifting Competition Management System review audit constraint. The owner applied `migrations/fix_owlcms_review_audit_action_check.sql` and reported a successful rerun of `tests/owlcms-review-selections.sql`. The test rolls back its simulated publication. Worker deployment, live archive verification and shard regeneration remain pending.
+
+## [Added] - 2026-12-31 (Eastern Standard Time)
+
+- Open Weightlifting Competition Management System review requests can store optional uploader selections independently of the quarantined file. The submission procedure keeps existing callers and response fields compatible. The owner applied the production migration and verified service access. Direct uploads and separate-meet staging share the frontend publication helper.
+
+- Open Weightlifting Competition Management System geographic sweeps and applied subdivision backfills now request one authenticated `/archive` refresh per run with saved changes. Failures are logged without undoing corrections. Deployment requires `REVALIDATION_ORIGIN` and either `REVALIDATION_SECRET` or `OWLCMS_API_KEY`.
+
 ## [Fixed] - 2026-12-31 (Eastern Standard Time)
+
+- Open Weightlifting Competition Management System publication and catch-up sweeps recover address evidence for a matching published municipality even before the first inference snapshot. They recheck host evidence, preserve reviewed and blank cities and skip protected locations.
 
 - International Weightlifting Federation imports now parse the country suffix separately, recover city names from original event cards and preserve populated locations on repeat imports. Olympic Weightlifting Competition Management System imports and publication sweeps separate recognizable host addresses from municipalities, keep original evidence for retries, respect manual corrections and require matching venue and municipality evidence for new coordinates. These backend changes require deployment. The owner verified 29 historical corrections across 22 meets and reported rebuilding their shards.
 - USA Weightlifting scrapers and geocoders now check competition dates, venue evidence, state boundaries and conflicting postal codes. They hold ambiguous locations, prevent city-only venue coordinates and clear stale elevations when points change. Verified manual venue coordinates can receive missing elevation without moving the point.

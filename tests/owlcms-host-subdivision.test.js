@@ -1,5 +1,6 @@
 const { resolveSubdivision, saveIfUnchanged } = require('../scripts/production/lib/owlcms-host-subdivision');
 const { backfill } = require('../scripts/production/backfill-owlcms-host-subdivisions');
+jest.mock('../scripts/production/lib/revalidate-archive', () => ({ revalidateArchive: jest.fn() }));
 
 const base = { meet_id: 39, status: 'published', city: 'La Prairie, Québec', country: 'Canada',
     host_country_code: 'CAN', host_subdivision_name: null, host_subdivision_code: null,
@@ -97,17 +98,25 @@ test('a concurrent correction prevents a stale write', async () => {
     expect(corrected.host_subdivision_code).toBeNull();
 });
 
+const sweepRows = [];
+const geocode = jest.fn();
+const { revalidateArchive } = require('../scripts/production/lib/revalidate-archive');
+jest.doMock('dotenv', () => ({ config: jest.fn() }));
+jest.doMock('@supabase/supabase-js', () => ({ createClient: () => ({
+    from: table => mockClient(table === 'owlcms_meets' ? sweepRows : []).from()
+}) }));
+jest.doMock('../scripts/production/owlcms-geocoder', () => ({ geocodeOwlcmsMeet: geocode }));
+const { sweep } = require('../scripts/production/sweep-owlcms-geocodes');
+beforeEach(() => {
+    sweepRows.length = 0;
+    geocode.mockReset();
+    revalidateArchive.mockReset();
+});
+
 test('targeted and batch sweeps fill subdivisions without re-geocoding confirmed coordinates', async () => {
-    const rows = [{ ...base, latitude: 45.4, longitude: -73.5 },
-        { ...base, meet_id: 47, city: '3055 Bd Rome, Brossard, QC J4Y 1S9', latitude: 45.45, longitude: -73.45 }];
-    const client = mockClient(rows);
-    const geocode = jest.fn();
-    jest.doMock('dotenv', () => ({ config: jest.fn() }));
-    jest.doMock('@supabase/supabase-js', () => ({ createClient: () => ({
-        from: table => table === 'owlcms_meets' ? client.from() : mockClient([]).from()
-    }) }));
-    jest.doMock('../scripts/production/owlcms-geocoder', () => ({ geocodeOwlcmsMeet: geocode }));
-    const { sweep } = require('../scripts/production/sweep-owlcms-geocodes');
+    const rows = sweepRows;
+    rows.push({ ...base, latitude: 45.4, longitude: -73.5 },
+        { ...base, meet_id: 47, city: '3055 Bd Rome, Brossard, QC J4Y 1S9', latitude: 45.45, longitude: -73.45 });
     await sweep({ meetId: 39 });
     expect(rows[0].host_subdivision_code).toBe('CA-QC');
     expect(rows[1].host_subdivision_code).toBeNull();
@@ -147,4 +156,83 @@ test('an uploader clearing a field during lookup prevents saving stale evidence'
     const changed = {...read,uploader_selections:{host_country_code:'CAN',cleared:['city']}};
     expect(await saveIfUnchanged(mockClient([changed]),read,{city:'La Prairie'})).toBe(false);
     expect(changed.city).toBe(base.city);
+});
+
+const brossard = '3055 Bd Rome, Brossard, QC J4Y 1S9';
+describe.each(['direct', 'separate'])('%s published rows', path => {
+    test.each([
+        [901, 'Brossard', brossard, 'CAN', 'Canada', 'Québec', 'CA-QC', '3055 Bd Rome', 'J4Y 1S9'],
+        [902, 'Charlotte', '624 Anderson St, Charlotte, NC 28205', 'USA', 'United States',
+            'North Carolina', 'US-NC', '624 Anderson St', '28205']
+    ])('enriches %s from the original address and retries without losing evidence',
+        async (meet_id, city, rawCity, host, country, subdivision, code, venue, postalCode) => {
+            const raw_payload = { competition: { competitionCity: rawCity } };
+            const row = { meet_id, status:'published', rawCity, city, raw_payload,
+                ...(path === 'direct' ? { host_country_code:host, uploader_selections:{host_country_code:host} }
+                    : { country }) };
+            if (path === 'separate') raw_payload.competition.country = country;
+            const original = structuredClone(raw_payload);
+            sweepRows.push(row);
+            revalidateArchive.mockImplementation(() => {
+                expect(row.host_subdivision_code).toBe(code);
+            });
+            await sweep(path === 'direct' ? { meetId:meet_id } : {});
+            expect(row).toMatchObject({city, host_subdivision_name:subdivision, host_subdivision_code:code,
+                geography_inference:{competition_city_raw:rawCity, municipality:{city, street:venue, postalCode}}});
+            expect(geocode.mock.calls[0][0]).toMatchObject({city,venue,postalCode,subdivision});
+            geocode.mockResolvedValueOnce({latitude:45, longitude:-73, provider:'fixture'});
+            await sweep(path === 'direct' ? {} : { meetId:meet_id });
+            expect(geocode.mock.calls[1][0]).toMatchObject({city,venue,postalCode,subdivision});
+            const saved = structuredClone(row);
+            await sweep();
+            expect(row).toEqual(saved);
+            expect(row.raw_payload).toEqual(original);
+            expect(geocode).toHaveBeenCalledTimes(2);
+            expect(revalidateArchive).toHaveBeenCalledTimes(2);
+        });
+});
+
+test('root fallback with stale snapshot keeps verified coordinates and unrelated metadata', async () => {
+    const row = { ...base, city:'Brossard', rootCity:brossard, latitude:45.45, longitude:-73.45,
+        geography_inference:{ note:'keep', competition_city_raw:'Laval, QC', municipality:{city:'Brossard'} } };
+    sweepRows.push(row);
+    await sweep();
+    expect(row).toMatchObject({city:'Brossard', latitude:45.45, longitude:-73.45,
+        host_subdivision_name:'Québec', host_subdivision_code:'CA-QC',
+        geography_inference:{note:'keep', competition_city_raw:brossard}});
+    expect(geocode).not.toHaveBeenCalled();
+});
+
+test.each([
+    {city:null}, {city:null, uploader_selections:{cleared:['city']}},
+    {uploader_selections:{cleared:['city']}}, {uploader_selections:{cleared:['host_country_code']}},
+    {geography_inference:{manual_override:true}}, {geography_inference:{subdivision_applicable:false}},
+    {host_subdivision_code:'CA-ON'}, {venue:'Arena, Toronto, ON'}, {selectedCountry:'USA'}
+])('leaves protected, blank and conflicting evidence untouched %j', async overrides => {
+    const row = {...base, rawCity:brossard, city:'Brossard', ...overrides};
+    const before = structuredClone(row);
+    sweepRows.push(row);
+    await sweep({meetId:row.meet_id});
+    await sweep();
+    expect(row).toEqual(before);
+    expect(geocode).not.toHaveBeenCalled();
+    expect(revalidateArchive).not.toHaveBeenCalled();
+});
+
+test('independent venue evidence can resolve a subdivision while the city stays null', async () => {
+    const row = {...base, city:null, rawCity:brossard, venue:'Arena, Toronto, ON'};
+    sweepRows.push(row);
+    await sweep();
+    expect(row).toMatchObject({city:null, host_subdivision_code:'CA-ON'});
+    expect(geocode).not.toHaveBeenCalled();
+});
+
+test('a reviewed city cannot inherit a different original address or raw venue', async () => {
+    const row = {...base, city:'Laval', rawCity:brossard, rawVenue:'Old arena',
+        geography_inference:{municipality:{city:'Brossard'}, competition_city_raw:brossard}};
+    sweepRows.push(row);
+    await sweep();
+    expect(geocode.mock.calls[0][0]).toMatchObject({city:'Laval', venue:null, postalCode:null, subdivision:null});
+    expect(row.host_subdivision_code).toBeNull();
+    expect(revalidateArchive).not.toHaveBeenCalled();
 });

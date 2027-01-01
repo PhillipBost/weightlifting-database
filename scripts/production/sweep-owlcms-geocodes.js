@@ -53,59 +53,91 @@ async function sweep(options = {}) {
 
     const { publishedMeets, coordinates, resolveSubdivision, saveIfUnchanged,
         protectedHost, hostMunicipality } = require('./lib/owlcms-host-subdivision');
-    for await (const meet of publishedMeets(supabase, meetId, true)) {
-        const patch = {};
-        try {
-            if (protectedHost(meet)) continue;
-            // A retry must use the same postal and street evidence as the first
-            // attempt. Discard the saved evidence if the reviewed city changed.
-            const prior = meet.geography_inference;
-            const source = prior?.competition_city_raw && prior.municipality?.city === meet.city
-                ? { ...meet, city: prior.competition_city_raw } : meet;
-            const parsed = hostMunicipality(source);
-            if (['region_conflict','country_conflict'].includes(parsed.reason)) continue;
-            // Only normalize a copy of the submitted value. A different live
-            // city can be a reviewed correction, even without a manual flag.
-            const original = meet.rawCity || meet.rootCity;
-            // The publication hook targets one meet. During a catch-up sweep
-            // only extract embedded addresses, leaving historical labels alone.
-            const normalizeCity = meetId != null || parsed.street || parsed.postalCode;
-            if (normalizeCity && source === meet && original && original === meet.city &&
-                parsed.city && parsed.city !== meet.city) {
-                patch.city = parsed.city;
-                patch.geography_inference = { ...meet.geography_inference,
-                    competition_city_raw: original, municipality: parsed };
-            }
-            if (parsed.city && !coordinates(meet)) {
-                const geo = await geocodeOwlcmsMeet({
-                    venue: parsed.street || meet.venue || meet.rawVenue,
-                    city: parsed.city,
-                    country: meet.host_country_code || meet.selectedCountry || meet.country,
-                    subdivision: meet.host_subdivision_name || parsed.regionName,
-                    postalCode: parsed.postalCode
-                });
-                if (geo && coordinates(geo) &&
-                    (meet.latitude == null || Number(meet.latitude) === Number(geo.latitude)) &&
-                    (meet.longitude == null || Number(meet.longitude) === Number(geo.longitude))) {
-                    if (meet.latitude == null) patch.latitude = geo.latitude;
-                    if (meet.longitude == null) patch.longitude = geo.longitude;
-                    patch.geography_inference = { ...(patch.geography_inference || meet.geography_inference),
-                        geocoding: geo };
+    const { revalidateArchive } = require('./lib/revalidate-archive');
+    let changed = false;
+    try {
+        for await (const meet of publishedMeets(supabase, meetId, true)) {
+            const patch = {};
+            try {
+                if (protectedHost(meet)) continue;
+                const prior = meet.geography_inference;
+                const original = meet.rawCity?.trim() ? meet.rawCity : meet.rootCity;
+                let source = meet;
+                let parsed = hostMunicipality(meet);
+                if (['region_conflict', 'country_conflict'].includes(parsed.reason)) continue;
+                // Frontend publications can already have a clean city but no snapshot.
+                // Recheck the address against today's host selections and venue.
+                const snapshot = prior?.competition_city_raw && prior.municipality?.city === meet.city
+                    ? prior.competition_city_raw : null;
+                // A missing city can still have independent venue evidence for
+                // subdivision resolution. Never recover its city from the file.
+                for (const city of parsed.city ? new Set([snapshot, original]) : []) {
+                    if (!city || city === meet.city) continue;
+                    const candidate = { ...meet, city, venue: meet.venue || meet.rawVenue };
+                    const address = hostMunicipality(candidate);
+                    if (['region_conflict', 'country_conflict'].includes(address.reason)) {
+                        parsed = null;
+                        break;
+                    }
+                    if (address.city !== meet.city) continue;
+                    source = candidate;
+                    parsed = address;
+                    break;
                 }
+                if (!parsed) continue;
+                // Only normalize a copy of the submitted value. A different live
+                // city can be a reviewed correction, even without a manual flag.
+                // The publication hook targets one meet. During a catch-up sweep
+                // only extract embedded addresses, leaving historical labels alone.
+                const normalizeCity = meetId != null || parsed.street || parsed.postalCode;
+                if (normalizeCity && source === meet && original && original === meet.city &&
+                    parsed.city && parsed.city !== meet.city) {
+                    patch.city = parsed.city;
+                    patch.geography_inference = { ...meet.geography_inference,
+                        competition_city_raw: original, municipality: parsed };
+                }
+                if (parsed.city && !coordinates(meet)) {
+                    const geo = await geocodeOwlcmsMeet({
+                        venue: parsed.street || meet.venue || (!original || source !== meet || original === meet.city ? meet.rawVenue : null),
+                        city: parsed.city,
+                        country: meet.host_country_code || meet.selectedCountry || meet.country,
+                        subdivision: meet.host_subdivision_name || parsed.regionName,
+                        postalCode: parsed.postalCode
+                    });
+                    if (geo && coordinates(geo) &&
+                        (meet.latitude == null || Number(meet.latitude) === Number(geo.latitude)) &&
+                        (meet.longitude == null || Number(meet.longitude) === Number(geo.longitude))) {
+                        if (meet.latitude == null) patch.latitude = geo.latitude;
+                        if (meet.longitude == null) patch.longitude = geo.longitude;
+                        patch.geography_inference = { ...(patch.geography_inference || meet.geography_inference),
+                            geocoding: geo };
+                    }
+                }
+                // Country inferred by this search is not independent host evidence.
+                const outcome = await resolveSubdivision({
+                    ...meet, ...patch, city: parsed.regionCode ? source.city : parsed.city
+                });
+                Object.assign(patch, outcome.patch);
+                if (Object.keys(patch).length) {
+                    if (source !== meet) {
+                        patch.geography_inference = { ...(patch.geography_inference || prior),
+                            competition_city_raw: source.city, municipality: parsed };
+                    }
+                    if (!await saveIfUnchanged(supabase, meet, patch)) {
+                        console.warn('[SWEEP] Concurrent change, skipped meet', meet.meet_id);
+                        continue;
+                    }
+                    changed = true;
+                }
+                if (outcome.reason !== 'complete') {
+                    console.log('[SWEEP] Subdivision', meet.meet_id, outcome.reason, outcome.duration_ms, 'ms');
+                }
+            } catch (err) {
+                console.error('[SWEEP] Geography error for meet', meet.meet_id, err.message);
             }
-            // Country inferred by this search is not independent host evidence.
-            const outcome = await resolveSubdivision({
-                ...meet, ...patch, city: parsed.regionCode ? source.city : parsed.city
-            });
-            Object.assign(patch, outcome.patch);
-            if (Object.keys(patch).length && !await saveIfUnchanged(supabase, meet, patch)) {
-                console.warn('[SWEEP] Concurrent change, skipped meet', meet.meet_id);
-            } else if (outcome.reason !== 'complete') {
-                console.log('[SWEEP] Subdivision', meet.meet_id, outcome.reason, outcome.duration_ms, 'ms');
-            }
-        } catch (err) {
-            console.error('[SWEEP] Geography error for meet', meet.meet_id, err.message);
         }
+    } finally {
+        if (changed) await revalidateArchive();
     }
 
     // Sync missing country_code on owlcms_meet_results from owlcms_lifters
